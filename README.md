@@ -166,6 +166,19 @@ The MATLAB implementation of the Nervus/Nicolet file format in the [FieldTrip](h
 
 Development was assisted by various coding models used through Cursor.
 
+## Provenance
+
+This is the BDI-maintained release line of the converter, kept as a GitHub fork so the full Git history and every
+author's attribution are retained:
+
+- `haukurtg/e2edfconverter` — the upstream converter (versions 0.2.x–0.4.2, PyPI `nicolet-e2edf`).
+- `urh92/e2edfconverter` — the PSG work: native PSG sampling rates, ECG polarity, patient metadata, sleep-stage
+  hypnograms.
+- `magnusgp/e2edfconverter` — the merge of upstream 0.4.2 into the PSG work.
+
+Releases here use the version `<upstream version>+bdi.<n>` (a local version label, never published to PyPI, so it cannot
+collide with an upstream release). BDI Pipeline and Computerome pin one release tag; see `CHANGELOG.md`.
+
 ## License
 
 GPL-3.0 — see `LICENSE`.
