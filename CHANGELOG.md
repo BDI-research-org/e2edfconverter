@@ -17,6 +17,10 @@ rates, ECG polarity, patient metadata read from the header, sleep-stage hypnogra
   `_format_event_tal`, `_distribute_events_to_records`) is byte-for-byte the pinned PSG revision `4b6c36f`'s source,
   so recordings converted with `4b6c36f` keep their event timing and annotations. Header index readers differ only in
   bounds checks and bulk decoding (`_read_main_index`, `_read_qi_index2`); opt-in coalesced reads stay off by default.
+- Not verified by this release: the 0.4.0 vectorised EDF record writing and bulk waveform decoding are stated by their
+  authors to leave output bytes unchanged and are covered by `tools/validate_regression_equivalence.py`. Run that
+  validator on real recordings before converting NEW data with this release; nothing already converted needs
+  reconversion.
 - Known, unchanged since `4b6c36f`: `test_write_edf_rejects_fractional_sampling_rate` fails, because the PSG revision
   deliberately writes native fractional rates.
 
