@@ -4,6 +4,22 @@
 
 -
 
+## 0.4.2+bdi.1 (2026-12-01)
+
+First release of the BDI-maintained converter: the one converter BDI Pipeline and Computerome pin. It is
+`upstream 0.4.2` (haukurtg/e2edfconverter) merged with the PSG work (urh92/e2edfconverter: native PSG sampling
+rates, ECG polarity, patient metadata read from the header, sleep-stage hypnograms as EDF+ annotations).
+
+- No converter code changed in this release: the code is `5d0546e` (the merge `5c45cea` of upstream 0.4.2 into the
+  PSG/hypnogram fork, and the merge of that PR). Only the version and the project metadata differ.
+- Output compatibility: the event path (`_adjust_events_for_gaps`, `_filter_vendor_events`, `_segment_events`,
+  `_sleep_stage_events`, `_read_events`, `_read_segments`, `_normalize_event`, `_try_parse_hypno`, `_read_hypnogram`,
+  `_format_event_tal`, `_distribute_events_to_records`) is byte-for-byte the pinned PSG revision `4b6c36f`'s source,
+  so recordings converted with `4b6c36f` keep their event timing and annotations. Header index readers differ only in
+  bounds checks and bulk decoding (`_read_main_index`, `_read_qi_index2`); opt-in coalesced reads stay off by default.
+- Known, unchanged since `4b6c36f`: `test_write_edf_rejects_fractional_sampling_rate` fails, because the PSG revision
+  deliberately writes native fractional rates.
+
 ## 0.4.2 (2026-08-29)
 
 - Fix README image URLs so the logo and terminal screenshot render on PyPI.

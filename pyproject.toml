@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nicolet-e2edf"
-version = "0.4.2"
+version = "0.4.2+bdi.1"
 description = "Open-source Python converter for Natus/Nicolet/Nervus .e EEG recordings to EDF+."
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -71,9 +71,9 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/haukurtg/e2edfconverter"
-Repository = "https://github.com/haukurtg/e2edfconverter"
-Issues = "https://github.com/haukurtg/e2edfconverter/issues"
-Changelog = "https://github.com/haukurtg/e2edfconverter/blob/main/CHANGELOG.md"
+Repository = "https://github.com/BDI-research-org/e2edfconverter"
+Issues = "https://github.com/BDI-research-org/e2edfconverter/issues"
+Changelog = "https://github.com/BDI-research-org/e2edfconverter/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
