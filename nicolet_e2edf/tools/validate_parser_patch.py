@@ -9,7 +9,11 @@ whichever ``nicolet_e2edf`` is first on ``PYTHONPATH`` (run it once per checkout
 * ``convert --manifest M --out DIR``: converts every manifest recording to EDF with
   ``convert_file(..., json_sidecar=False)`` and writes ``DIR/<id>/`` plus
   ``DIR/<id>.digest.json``. The manifest is JSON lines ``{"id", "group", "path"}``
-  with ``group`` in ``affected`` or ``control``.
+  with ``group`` in ``affected`` (known deficits), ``control`` (predicted unchanged by the
+  patch: the geometry and the montage packets are identical under both readings) or
+  ``sensitive`` (no deficit, but the patch is predicted to change something).
+  ``--groups``, ``--split-by-segment`` and ``--no-sidecar`` choose what is converted and
+  how; a recording may write several EDFs (split mode) and each is compared by name.
 * ``compare --base DIR --patched DIR [--report FILE]``: compares the two trees
   recording by recording: byte identity, channel mapping, calibration, sampling
   rates, duration and record axis, waveform samples, event alignment.
@@ -31,7 +35,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-GROUPS = ("affected", "control")
+GROUPS = ("affected", "control", "sensitive")
 ANNOTATIONS = "EDF Annotations"
 CHUNK = 1 << 20
 
@@ -185,11 +189,17 @@ def convert_all(args) -> int:
     from nicolet_e2edf.nicolet import cli, header  # noqa: PLC0415
 
     rows = read_manifest(args.manifest)
+    if args.groups:
+        rows = [r for r in rows if r["group"] in args.groups.split(",")]
     private_dir(args.out)
     identity = {
         "package_file_sha256": hashlib.sha256(Path(header.__file__).read_bytes()).hexdigest(),
         "reads_48_byte_entries": hasattr(header, "_INFO_CHANGE_ENTRY"),
         "version": getattr(nicolet_e2edf, "__version__", None),
+        "options": {
+            "split_by_segment": args.split_by_segment,
+            "json_sidecar": not args.no_sidecar,
+        },
     }
     (args.out / "identity.json").write_text(json.dumps(identity), encoding="utf-8")
     outcomes = Counter()
@@ -204,11 +214,17 @@ def convert_all(args) -> int:
         result = {"id": row["id"], "group": row["group"]}
         signal.alarm(args.timeout)
         try:
-            cli.convert_file(Path(row["path"]), target, [], json_sidecar=False)
+            cli.convert_file(
+                Path(row["path"]),
+                target,
+                [],
+                json_sidecar=not args.no_sidecar,
+                split_by_segment=args.split_by_segment,
+            )
             edfs = sorted(target.glob("*.edf"))
-            if len(edfs) != 1:
-                raise Failure("expected_one_edf")
-            result.update(status="ok", edf=edfs[0].name, digest=digest_edf(edfs[0]))
+            if not edfs:
+                raise Failure("no_edf_written")
+            result.update(status="ok", files={e.name: digest_edf(e) for e in edfs})
         except Exception as exc:  # noqa: BLE001 - reason code only, never the message
             result.update(
                 status="failed",
@@ -275,19 +291,14 @@ def compare_events(base: list, patched: list) -> dict:
     return {name: n for name, n in result.items() if n}
 
 
-def compare_recording(base_dir: Path, patched_dir: Path, base: dict, patched: dict) -> dict:
-    result = {"group": base["group"], "base": base["status"], "patched": patched["status"]}
-    if base["status"] != "ok" or patched["status"] != "ok":
-        result["error"] = [base.get("error_type"), patched.get("error_type")]
-        return result
-    a, b = base["digest"], patched["digest"]
-    result["bytes_identical"] = a["file_sha256"] == b["file_sha256"]
+def compare_file(base_edf: Path, patched_edf: Path, a: dict, b: dict) -> dict:
+    result = {"bytes_identical": a["file_sha256"] == b["file_sha256"]}
     sa = [s for s in a["signals"] if s["label"] != ANNOTATIONS]
     sb = [s for s in b["signals"] if s["label"] != ANNOTATIONS]
     la, lb = [s["label"] for s in sa], [s["label"] for s in sb]
+    result["channels"] = [len(la), len(lb)]
     result["labels_same_order"] = la == lb
     result["labels_same_set"] = sorted(la) == sorted(lb)
-    result["channels"] = [len(la), len(lb)]
     ca, cb = {s["label"]: s for s in sa}, {s["label"]: s for s in sb}
     common = [x for x in la if x in cb and la.count(x) == 1 and lb.count(x) == 1]
     result["calibration_same"] = all(all(ca[x][k] == cb[x][k] for k in CAL) for x in common)
@@ -301,10 +312,6 @@ def compare_recording(base_dir: Path, patched_dir: Path, base: dict, patched: di
     result["start_same"] = a["start"] == b["start"]
     result["record_axis_same"] = a["record_axis"] == b["record_axis"]
     waveform = Counter()
-    base_edf, patched_edf = (
-        base_dir / base["id"] / base["edf"],
-        patched_dir / patched["id"] / patched["edf"],
-    )
     ha, hb = read_header(base_edf), read_header(patched_edf)
     for x in common:
         if ca[x]["sha256"] == cb[x]["sha256"]:
@@ -317,13 +324,38 @@ def compare_recording(base_dir: Path, patched_dir: Path, base: dict, patched: di
         ] += 1
     waveform["unmatched_base"] = len(la) - len(common)
     waveform["unmatched_patched"] = len(lb) - len(common)
-    result["waveform"] = dict(waveform)
+    result["waveform"] = {k: n for k, n in waveform.items() if n}
     result["events"] = compare_events(a["events"], b["events"])
-    result["events_same"] = (
-        result["events"].get("shifted", 0) == 0
-        and result["events"].get("only_base", 0) == 0
-        and result["events"].get("only_patched", 0) == 0
-    )
+    result["events_same"] = not result["events"].keys() - {"same_onset"}
+    return result
+
+
+def compare_recording(base_dir: Path, patched_dir: Path, base: dict, patched: dict) -> dict:
+    result = {"group": base["group"], "base": base["status"], "patched": patched["status"]}
+    if base["status"] != "ok" or patched["status"] != "ok":
+        result["error"] = [base.get("error_type"), patched.get("error_type")]
+        return result
+    names_a, names_b = set(base["files"]), set(patched["files"])
+    result["files"] = [len(names_a), len(names_b)]
+    result["file_set_same"] = names_a == names_b
+    parts = [
+        compare_file(
+            base_dir / base["id"] / name,
+            patched_dir / patched["id"] / name,
+            base["files"][name],
+            patched["files"][name],
+        )
+        for name in sorted(names_a & names_b)
+    ]
+    for flag in FLAGS:
+        result[flag] = bool(parts) and all(p[flag] for p in parts)
+    result["bytes_identical"] = result["bytes_identical"] and result["file_set_same"]
+    result["channels"] = [sum(p["channels"][i] for p in parts) for i in (0, 1)]
+    for key in ("waveform", "events"):
+        total = Counter()
+        for part in parts:
+            total.update(part[key])
+        result[key] = dict(total)
     return result
 
 
@@ -361,6 +393,7 @@ def aggregate(results: dict) -> dict:
             c["both_ok"] += 1
             for flag in FLAGS:
                 c[flag] += bool(r[flag])
+            c["file_set_same"] += bool(r["file_set_same"])
             c["changed"] += not r["bytes_identical"]
             for category, n in r["waveform"].items():
                 c[f"signals_{category}"] += n
@@ -401,8 +434,11 @@ def compare_all(args) -> int:
         for name, value in sorted(counts.items()):
             print(f"{group}.{name}={masked(value)}")
     controls = summary["control"]
-    clean = not controls.get("changed") and controls.get("patched_ok") == controls.get("n")
-    print(f"controls_unchanged={str(bool(clean)).lower()}")
+    if not controls["n"]:
+        print("controls_unchanged=no_controls")
+    else:
+        clean = not controls.get("changed") and controls.get("patched_ok") == controls["n"]
+        print(f"controls_unchanged={str(bool(clean)).lower()}")
     return 0
 
 
@@ -413,6 +449,9 @@ def main(argv=None) -> int:
     conv.add_argument("--manifest", type=Path, required=True)
     conv.add_argument("--out", type=Path, required=True)
     conv.add_argument("--timeout", type=int, default=3600, help="seconds per recording")
+    conv.add_argument("--groups", help="comma-separated groups to convert (default all)")
+    conv.add_argument("--split-by-segment", action="store_true")
+    conv.add_argument("--no-sidecar", action="store_true", help="skip the JSON sidecar")
     comp = sub.add_parser("compare")
     comp.add_argument("--base", type=Path, required=True)
     comp.add_argument("--patched", type=Path, required=True)
