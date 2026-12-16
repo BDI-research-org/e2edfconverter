@@ -10,7 +10,9 @@ whichever ``nicolet_e2edf`` is first on ``PYTHONPATH`` (run it once per checkout
   ``convert_file(..., json_sidecar=False)`` and writes ``DIR/<id>/`` plus
   ``DIR/<id>.digest.json``. The manifest is JSON lines ``{"id", "group", "path"}``
   with ``group`` in ``affected`` (known deficits), ``control`` (predicted unchanged by the
-  patch: the geometry and the montage packets are identical under both readings) or
+  patch: every segment's labels, sensors, references, rates, calibration, sample counts,
+  durations and dates are identical under both readings; a control may still differ in
+  which TSInfo packets were read) or
   ``sensitive`` (no deficit, but the patch is predicted to change something).
   ``--groups``, ``--split-by-segment`` and ``--no-sidecar`` choose what is converted and
   how; a recording may write several EDFs (split mode) and each is compared by name.
