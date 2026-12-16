@@ -22,6 +22,7 @@ import math
 import os
 import re
 import signal
+import struct
 import sys
 import time
 from datetime import timedelta
@@ -194,13 +195,16 @@ def census_one(path: Path) -> dict:
     f["edf_record_bytes_gt_61440_before_tal"] = rate_bytes > 61440
     rec["edf_record_bytes_bucket"] = int(rate_bytes // 8192)
 
-    # ---- EVENT / ANN ------------------------------------------------------------------------------
+    # ---- EVENT / ANN / EVENT-02 --------------------------------------------------------------------
     ev = h.Events or []
     rec["n_events"] = len(ev)
+    dated = [e for e in ev if getattr(e, "date", None) is not None]
+    f["events_without_date"] = len(dated) != len(ev)
+    rec["n_events_without_date"] = len(ev) - len(dated)
     ends = [s.date.timestamp() + s.duration for s in segs]
     starts = [s.date.timestamp() for s in segs]
     in_gap = before = after = no_seg = 0
-    for e in ev:
+    for e in dated:
         t = e.date.timestamp()
         if e.segmentIndex is None:
             no_seg += 1
@@ -219,12 +223,28 @@ def census_one(path: Path) -> dict:
     f["events_without_segment_index"] = no_seg > 0
     f["event_label_control_char"] = any(CTRL.search((e.label or "") + (e.annotation or "")) for e in ev)
     f["event_label_non_ascii_only"] = any(
-        e.rawLabel and not any(c.isascii() and c.isalnum() for c in e.rawLabel) and e.rawLabel.strip() for e in ev
+        e.rawLabel and e.rawLabel.strip() and not any(c.isascii() and c.isalnum() for c in e.rawLabel) for e in ev
     )
-    keys = Counter((e.IDStr, round(e.date.timestamp(), 3), e.label) for e in ev)
+    keys = Counter((e.IDStr, round(e.date.timestamp(), 3), e.label) for e in dated)
     f["event_dedup_key_collisions"] = any(v > 1 for v in keys.values())
     rec["event_dedup_key_collision_count"] = int(sum(v - 1 for v in keys.values() if v > 1))
     rec["event_guid_count"] = len({e.GUID for e in ev})
+    # EVENT-02: raw packets -> normalised -> gap-adjusted, counts only (drop reasons by stage)
+    try:
+        with path.open("rb") as handle:
+            raw = hdr._read_events(handle, h.StaticPackets, h.MainIndex, h.Segments)
+        norm = hdr.normalize_events(raw, event_type_info=h.EventTypeInfo)
+        from nicolet_e2edf.nicolet import cli as ncli
+
+        adj = ncli._adjust_events_for_gaps(norm, h.Segments, h.startDateTime or segs[0].date)
+        rec["events_raw"] = len(raw)
+        rec["events_after_normalize"] = len(norm)
+        rec["events_after_gap_adjust"] = len(adj)
+        f["events_dropped_by_normalize"] = len(norm) < len(raw)
+        f["events_dropped_by_gap_adjust_or_dedup"] = len(adj) < len(norm)
+        f["events_raw_differs_from_header_events"] = len(raw) != len(ev)
+    except Exception as exc:
+        f["event_pipeline_probe_failed"] = type(exc).__name__
 
     # ---- HYPNO ---------------------------------------------------------------------------------------
     ss = h.SleepScores or []
@@ -239,13 +259,62 @@ def census_one(path: Path) -> dict:
     )
     f["sleepscoreinfo_packet_present"] = any(p.IDStr == "SLEEPSCOREINFOGUID" for p in h.StaticPackets)
     f["sleepscore_present_but_no_set_accepted"] = f["sleepscoreinfo_packet_present"] and not ss
+    # HYPNO-03: every UNKNOWN packet within 12 positions after SLEEPSCOREINFOGUID, classified without content
+    try:
+        pos = next((i for i, p in enumerate(h.StaticPackets) if p.IDStr == "SLEEPSCOREINFOGUID"), None)
+        reasons: Counter = Counter()
+        scorers: Counter = Counter()
+        unknown_run = 0
+        if pos is not None:
+            with path.open("rb") as handle:
+                for dist in range(1, 13):
+                    if pos + dist >= len(h.StaticPackets):
+                        break
+                    pk = h.StaticPackets[pos + dist]
+                    if pk.IDStr != "UNKNOWN":
+                        break
+                    unknown_run += 1
+                    ents = [e for e in h.MainIndex if e.sectionIdx == pk.index]
+                    if not ents:
+                        reasons["no_index_entry"] += 1
+                        continue
+                    if len(ents) > 1:
+                        reasons["multi_section"] += 1
+                    e0 = ents[0]
+                    if e0.sectionL < 24:
+                        reasons["too_short"] += 1
+                        continue
+                    handle.seek(e0.offset)
+                    data = handle.read(e0.sectionL)
+                    h0, _h1, h2 = struct.unpack_from("<III", data, 0)
+                    scorers["scorer_%s" % (h0 if h0 < 3 else "other")] += 1
+                    body = len(data) - 12
+                    if dist > 9:
+                        reasons["beyond_9_packet_window"] += 1
+                    if h2 != 0:
+                        reasons["partial_start_offset"] += 1
+                    elif body % 12:
+                        reasons["not_multiple_of_12"] += 1
+                    elif hdr._try_parse_hypno(data) is None:
+                        reasons["rejected_other"] += 1
+                    else:
+                        reasons["accepted"] += 1
+        rec["hypno_unknown_run"] = unknown_run
+        rec["hypno_packet_reasons"] = dict(reasons)
+        rec["hypno_scorers"] = dict(scorers)
+        for k in ("partial_start_offset", "multi_section", "beyond_9_packet_window", "rejected_other", "not_multiple_of_12"):
+            f["hypno_packet_" + k] = reasons[k] > 0
+        f["hypno_nonprimary_scorer_present"] = (scorers["scorer_1"] + scorers["scorer_2"] + scorers["scorer_other"]) > 0
+    except Exception as exc:
+        f["hypno_probe_failed"] = type(exc).__name__
 
     # ---- ID ----------------------------------------------------------------------------------------------
     pi = h.PatientInfo or {}
     alt = str(pi.get("altID", "") or "")
     rec["altid_shape"] = "digits10" if re.fullmatch(r"\d{10}", alt) else "empty" if not alt else "other"
-    dob = pi.get("birthDate") or pi.get("dateOfBirth")
-    f["dob_sentinel_or_missing"] = bool(dob is None or str(dob)[:4] in ("1899", "1970", "None"))
+    dob = pi.get("DOB")
+    f["dob_sentinel_or_missing"] = bool(dob is None or getattr(dob, "year", 0) in (1899, 1970))
+    f["patientinfo_missing"] = not pi
     nm = " ".join(str(pi.get(k, "") or "") for k in ("firstName", "lastName"))
     f["patient_name_non_ascii"] = any(ord(c) > 127 for c in nm)
     f["patient_field_gt_80"] = len(alt) + len(nm) + 20 > 80
