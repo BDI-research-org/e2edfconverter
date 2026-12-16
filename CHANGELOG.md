@@ -20,7 +20,11 @@
   unchanged; that is to be validated, not assumed (`tools/validate_parser_patch.py`). The 48-byte layout and the
   reassembly are established on 28 recordings (706 entry GUIDs, 132 dynamic TSInfo packets); the rejection of an
   incomplete *static* table is not covered by that evidence and is applied for consistency. DERIVATIONGUID
-  (montage) packets are read through the same two corrections, so label recovery can change too.
+  (montage) packets are also read through the two corrections, which changes `MontageInfo2` and
+  `DynamicPackets` on the header object. Nothing in the package reads either outside `header.py` (checked
+  on `4b6c36f`, `8f2869f` and this branch; label recovery in `cli.py` uses the static `MontageInfo`), so the
+  EDF output does not depend on them. An earlier version of this entry said label recovery could change;
+  that was wrong.
 - On the zero-header-index path the modern parser's errors, including the new ones, are swallowed by the existing
   `except Exception` and the legacy reader is tried; a rejected file there surfaces as a legacy-format error.
 - Not changed: `_ts_entries_sane` (a table is accepted when at least half its entries are valid),
