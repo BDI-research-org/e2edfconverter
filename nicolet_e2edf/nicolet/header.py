@@ -386,6 +386,45 @@ def _read_info_guids(
     return result
 
 
+# One InfoChangeStream entry: packet GUID (16), two date doubles (OLE-day base
+# and fraction), the logical start of the packet in its section stream (u64) and
+# its size in bytes (u64). The index section length is a multiple of this stride.
+_INFO_CHANGE_ENTRY = struct.Struct("<16sddQQ")
+
+
+class IncompleteDynamicPacketError(ValueError):
+    """A dynamic TSInfo packet could not be reassembled to its declared size."""
+
+
+def _reassemble_packet(
+    handle: BinaryIO,
+    sections: Sequence[MainIndexEntry],
+    start: int,
+    size: int,
+) -> bytes:
+    """Read ``size`` bytes at logical offset ``start`` of a section stream.
+
+    The packet occupies the fixed logical range ``[start, start + size)``. The
+    sections of its stream are concatenated in index order, so the range can
+    span several of them; each section contributes its overlap with the range.
+    The result is shorter than ``size`` only when the sections do not cover it.
+    """
+    stop = start + size
+    collected = bytearray()
+    section_start = 0
+    for section in sections:
+        section_end = section_start + section.sectionL
+        read_start = max(start, section_start)
+        read_end = min(stop, section_end)
+        if read_start < read_end:
+            handle.seek(section.offset + (read_start - section_start), 0)
+            collected.extend(_read_exact(handle, read_end - read_start))
+        section_start = section_end
+        if section_start >= stop:
+            break
+    return bytes(collected)
+
+
 def _read_dynamic_packets(
     handle: BinaryIO,
     static_packets: list[StaticPacket],
@@ -398,28 +437,34 @@ def _read_dynamic_packets(
     if index_entry is None:
         return []
 
+    stride = _INFO_CHANGE_ENTRY.size
+    if index_entry.sectionL % stride:
+        raise ValueError(
+            f"InfoChangeStream length {index_entry.sectionL} is not a multiple of "
+            f"the {stride}-byte entry"
+        )
     handle.seek(index_entry.offset, 0)
-    count = index_entry.sectionL // 48
+    count = index_entry.sectionL // stride
     dynamic_packets: list[dict[str, object]] = []
     for i in range(int(count)):
-        guid_compact, guid_pretty = _mixed_endian_guid(_read_exact(handle, 16))
-        base_days = _read_double(handle)
-        frac_days = _read_double(handle)
+        guid_raw, base_days, frac_days, internal_offset_start, packet_size = (
+            _INFO_CHANGE_ENTRY.unpack(_read_exact(handle, stride))
+        )
+        guid_compact, guid_pretty = _mixed_endian_guid(guid_raw)
         seconds = base_days * DAY_SECONDS + frac_days - DATETIME_MINUS_FACTOR
         timestamp = _safe_posix_datetime(seconds)
-        date_fraction = _read_double(handle)
-        internal_offset_start = _read_u64(handle)
-        packet_size = _read_u64(handle)
         dynamic_packets.append(
             {
-                "offset": index_entry.offset + (i + 1) * 48,
+                "offset": index_entry.offset + (i + 1) * stride,
                 "guid": guid_compact,
                 "guidAsStr": guid_pretty,
                 "date": timestamp,
-                "datefrac": date_fraction,
+                # The entry has no third date double; kept for dict-shape compatibility.
+                "datefrac": None,
                 "internalOffsetStart": internal_offset_start,
                 "packetSize": packet_size,
                 "data": b"",
+                "dataComplete": False,
                 "IDStr": STATIC_PACKET_ID_MAP.get(guid_pretty, "UNKNOWN"),
             }
         )
@@ -434,31 +479,16 @@ def _read_dynamic_packets(
         sections = _main_index_by_section(main_index, static_packet.index)
         if not sections:
             continue
-
-        remaining = size
-        cursor = int(packet["internalOffsetStart"])
-        collected = bytearray()
-        accumulated_offset = 0
-        for section in sections:
-            section_start = accumulated_offset
-            section_end = section_start + section.sectionL
-            if cursor >= section_end:
-                accumulated_offset = section_end
-                continue
-            read_start = max(cursor, section_start)
-            read_end = min(cursor + remaining, section_end)
-            if read_end <= read_start:
-                accumulated_offset = section_end
-                continue
-            file_pos = section.offset + (read_start - section_start)
-            handle.seek(file_pos, 0)
-            chunk = _read_exact(handle, read_end - read_start)
-            collected.extend(chunk)
-            remaining -= len(chunk)
-            accumulated_offset = section_end
-            if remaining <= 0:
-                break
-        packet["data"] = bytes(collected)
+        data = _reassemble_packet(
+            handle, sections, int(packet["internalOffsetStart"]), size
+        )
+        packet["data"] = data
+        packet["dataComplete"] = len(data) == size
+        if packet["IDStr"] == "TSGUID" and len(data) != size:
+            # A truncated TSInfo table would be accepted with fewer channels.
+            raise IncompleteDynamicPacketError(
+                f"Dynamic TSInfo packet reassembled to {len(data)} of {size} declared bytes"
+            )
     return dynamic_packets
 
 
@@ -1344,10 +1374,13 @@ def _parse_tsinfo_entries(buffer: bytes, count_offset: int, data_offset: int) ->
     count = int.from_bytes(buffer[count_offset : count_offset + 4], "little")
     entries: list[TSEntry] = []
     offset = data_offset
+    available = max(0, len(buffer) - data_offset) // TS_ENTRY_STRIDE
+    if count > available:
+        raise ValueError(
+            f"TSInfo table declares {count} entries but holds only {available} complete entries"
+        )
     for _ in range(count):
         chunk = buffer[offset : offset + TS_ENTRY_STRIDE]
-        if len(chunk) < TS_ENTRY_STRIDE:
-            break
         inner = 0
         # Label (64 bytes UTF-16)
         label = _decode_utf16(chunk[inner : inner + TS_LABEL_SIZE * 2])

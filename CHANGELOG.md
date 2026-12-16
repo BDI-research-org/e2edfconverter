@@ -2,7 +2,23 @@
 
 ## Unreleased
 
--
+- Fix: the InfoChangeStream reader decodes the real 48-byte entry (packet GUID, two date doubles, logical start,
+  size). It read 56 bytes per entry while counting `sectionL // 48` entries, so every entry after the first was
+  misaligned: GUIDs did not resolve to a packet stream and starts and sizes were wrong. A section length that is
+  not a multiple of 48 is now rejected. Entry timestamps use the same formula as before. `datefrac` is `None`
+  (there is no third date double).
+- Fix: a dynamic packet is read from the fixed logical range `[start, start + size)` of its section stream, each
+  section contributing its overlap. The old reader shrank the window per fragment from the unchanged start, so a
+  packet spanning index sections came back short. Packets carry `dataComplete`.
+- Fix: a dynamic TSInfo packet that cannot be reassembled to its declared size raises
+  `IncompleteDynamicPacketError`, and a TSInfo table (dynamic or static) that declares more entries than the
+  bytes hold raises `ValueError`. Both used to be accepted with fewer channels, which lowered the expected sample
+  totals instead of failing. Truncated non-TSInfo packets keep their partial bytes with `dataComplete = False`.
+- Conversions that used to succeed with a silently shortened or misread channel table now fail. Recordings whose
+  TSInfo was read correctly are unchanged. Validate before reconverting: `tools/validate_parser_patch.py`.
+- Not changed: `_ts_entries_sane` (a table is accepted when at least half its entries are valid),
+  `_safe_posix_datetime` (out-of-range dates clamp to 1970), TSInfo selection by date, and the zero-header-index
+  fallback that swallows modern-parser errors. These are separate from this fix.
 
 ## 0.4.3rc2+bdi.1 (candidate, not approved for production)
 
