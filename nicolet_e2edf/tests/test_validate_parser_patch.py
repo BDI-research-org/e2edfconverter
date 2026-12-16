@@ -45,7 +45,7 @@ def digest_for(tmp: Path, name: str, signals, records, events=()) -> dict:
     folder = tmp / name
     folder.mkdir(parents=True, exist_ok=True)
     path = edf(folder / "x.edf", signals, records, events=events)
-    return {"status": "ok", "edf": "x.edf", "digest": v.digest_edf(path)}
+    return {"status": "ok", "files": {"x.edf": v.digest_edf(path)}}
 
 
 def entry(root: Path, rid: str, group: str, d: dict) -> None:
@@ -68,10 +68,13 @@ A = list(range(40))
 
 def test_digest_reads_signals_events_and_record_axis(tmp_path):
     d = digest_for(tmp_path, "a", [("Fp1", 4, A, 100.0)], 10, events=[(2.5, 1.0, "Arousal")])
-    assert [s["label"] for s in d["digest"]["signals"]] == ["Fp1", "EDF Annotations"]
-    assert d["digest"]["signals"][0]["samples"] == 40
-    assert d["digest"]["record_axis"] == [float(i) for i in range(10)]
-    assert len(d["digest"]["events"]) == 1 and d["digest"]["events"][0][:2] == [2.5, 1.0]
+    assert [s["label"] for s in d["files"]["x.edf"]["signals"]] == ["Fp1", "EDF Annotations"]
+    assert d["files"]["x.edf"]["signals"][0]["samples"] == 40
+    assert d["files"]["x.edf"]["record_axis"] == [float(i) for i in range(10)]
+    assert len(d["files"]["x.edf"]["events"]) == 1 and d["files"]["x.edf"]["events"][0][:2] == [
+        2.5,
+        1.0,
+    ]
 
 
 def test_streams_classify_prefix_and_divergence():
@@ -148,7 +151,6 @@ def test_compare_flags_what_changed_and_controls_stay_identical(tmp_path):
     assert aff["waveform"] == {
         "identical": 1,
         "diverges": 1,
-        "unmatched_base": 0,
         "unmatched_patched": 1,
     }
     assert aff["events_same"]
@@ -219,7 +221,7 @@ def test_convert_runs_the_converter_and_records_failures_as_codes(tmp_path, monk
         out.stat().st_mode & 0o777 == 0o700
         and (out / "r1.digest.json").stat().st_mode & 0o777 == 0o600
     )
-    assert calls[0]["json_sidecar"] is False
+    assert calls[0]["json_sidecar"] is True and calls[0]["split_by_segment"] is False
 
 
 def test_manifest_rejects_bad_rows(tmp_path):
@@ -227,3 +229,36 @@ def test_manifest_rejects_bad_rows(tmp_path):
     bad.write_text(json.dumps({"id": "a b", "group": "control", "path": "/x"}) + "\n")
     with pytest.raises(v.Failure):
         v.read_manifest(bad)
+
+
+def test_split_mode_and_group_filter_reach_the_converter_and_each_edf_is_digested(
+    tmp_path, monkeypatch
+):
+    from nicolet_e2edf.nicolet import cli
+
+    seen = []
+
+    def fake(path, out, rules, **kw):
+        seen.append((path.name, kw))
+        names = ["a_seg1.edf", "a_seg2.edf"] if kw["split_by_segment"] else ["a.edf"]
+        for name in names:
+            edf(out / name, [("Fp1", 4, A, 100.0)], 10)
+
+    monkeypatch.setattr(cli, "convert_file", fake)
+    manifest = tmp_path / "m.jsonl"
+    manifest.write_text(
+        json.dumps({"id": "r1", "group": "control", "path": str(tmp_path / "x.e")})
+        + "\n"
+        + json.dumps({"id": "r2", "group": "sensitive", "path": str(tmp_path / "y.e")})
+        + "\n"
+    )
+    out = tmp_path / "out"
+    args = ["convert", "--manifest", str(manifest), "--out", str(out), "--split-by-segment"]
+    assert v.main([*args, "--groups", "sensitive", "--no-sidecar"]) == 0
+    assert [name for name, _ in seen] == ["y.e"]
+    assert seen[0][1] == {"json_sidecar": False, "split_by_segment": True}
+    digest = json.loads((out / "r2.digest.json").read_text())
+    assert sorted(digest["files"]) == ["a_seg1.edf", "a_seg2.edf"]
+    assert not (out / "r1.digest.json").exists()
+    identity = json.loads((out / "identity.json").read_text())
+    assert identity["options"] == {"split_by_segment": True, "json_sidecar": False}

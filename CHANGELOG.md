@@ -14,8 +14,15 @@
   `IncompleteDynamicPacketError`, and a TSInfo table (dynamic or static) that declares more entries than the
   bytes hold raises `ValueError`. Both used to be accepted with fewer channels, which lowered the expected sample
   totals instead of failing. Truncated non-TSInfo packets keep their partial bytes with `dataComplete = False`.
-- Conversions that used to succeed with a silently shortened or misread channel table now fail. Recordings whose
-  TSInfo was read correctly are unchanged. Validate before reconverting: `tools/validate_parser_patch.py`.
+- Behaviour change: a conversion that used to succeed with a silently shortened or misread channel table now
+  fails, and a recording whose dynamic TSInfo moves from the static fallback to the dynamic tables converts with
+  different channels, rates or calibration. Recordings whose tables were read correctly are expected to be
+  unchanged; that is to be validated, not assumed (`tools/validate_parser_patch.py`). The 48-byte layout and the
+  reassembly are established on 28 recordings (706 entry GUIDs, 132 dynamic TSInfo packets); the rejection of an
+  incomplete *static* table is not covered by that evidence and is applied for consistency. DERIVATIONGUID
+  (montage) packets are read through the same two corrections, so label recovery can change too.
+- On the zero-header-index path the modern parser's errors, including the new ones, are swallowed by the existing
+  `except Exception` and the legacy reader is tried; a rejected file there surfaces as a legacy-format error.
 - Not changed: `_ts_entries_sane` (a table is accepted when at least half its entries are valid),
   `_safe_posix_datetime` (out-of-range dates clamp to 1970), TSInfo selection by date, and the zero-header-index
   fallback that swallows modern-parser errors. These are separate from this fix.
