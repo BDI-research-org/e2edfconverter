@@ -2,7 +2,34 @@
 
 ## Unreleased
 
--
+- Fix: the InfoChangeStream reader decodes the real 48-byte entry (packet GUID, two date doubles, logical start,
+  size). It read 56 bytes per entry while counting `sectionL // 48` entries, so every entry after the first was
+  misaligned: GUIDs did not resolve to a packet stream and starts and sizes were wrong. A section length that is
+  not a multiple of 48 is now rejected. Entry timestamps use the same formula as before. `datefrac` is `None`
+  (there is no third date double).
+- Fix: a dynamic packet is read from the fixed logical range `[start, start + size)` of its section stream, each
+  section contributing its overlap. The old reader shrank the window per fragment from the unchanged start, so a
+  packet spanning index sections came back short. Packets carry `dataComplete`.
+- Fix: a dynamic TSInfo packet that cannot be reassembled to its declared size raises
+  `IncompleteDynamicPacketError`, and a TSInfo table (dynamic or static) that declares more entries than the
+  bytes hold raises `ValueError`. Both used to be accepted with fewer channels, which lowered the expected sample
+  totals instead of failing. Truncated non-TSInfo packets keep their partial bytes with `dataComplete = False`.
+- Behaviour change: a conversion that used to succeed with a silently shortened or misread channel table now
+  fails, and a recording whose dynamic TSInfo moves from the static fallback to the dynamic tables converts with
+  different channels, rates or calibration. Recordings whose tables were read correctly are expected to be
+  unchanged; that is to be validated, not assumed (`tools/validate_parser_patch.py`). The 48-byte layout and the
+  reassembly are established on 28 recordings (706 entry GUIDs, 132 dynamic TSInfo packets); the rejection of an
+  incomplete *static* table is not covered by that evidence and is applied for consistency. DERIVATIONGUID
+  (montage) packets are also read through the two corrections, which changes `MontageInfo2` and
+  `DynamicPackets` on the header object. Nothing in the package reads either outside `header.py` (checked
+  on `4b6c36f`, `8f2869f` and this branch; label recovery in `cli.py` uses the static `MontageInfo`), so the
+  EDF output does not depend on them. An earlier version of this entry said label recovery could change;
+  that was wrong.
+- On the zero-header-index path the modern parser's errors, including the new ones, are swallowed by the existing
+  `except Exception` and the legacy reader is tried; a rejected file there surfaces as a legacy-format error.
+- Not changed: `_ts_entries_sane` (a table is accepted when at least half its entries are valid),
+  `_safe_posix_datetime` (out-of-range dates clamp to 1970), TSInfo selection by date, and the zero-header-index
+  fallback that swallows modern-parser errors. These are separate from this fix.
 
 ## 0.4.2+bdi.1 (2026-12-01)
 
