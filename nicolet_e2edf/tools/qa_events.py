@@ -855,7 +855,7 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
         if not sleep_info_present:
             for n in ("hypno.packets", "hypno.scorer", "hypno.first_section_only", "hypno.epoch_count_edf",
                       "hypno.partial_epoch", "hypno.clock"):
-                chk(rec, n, "CONSISTENT", note="no SLEEPSCOREINFOGUID packet: nothing scored")
+                un(rec, n, "no_hypnogram_in_source")
         else:
             sc = h.SleepScores or []
             chosen_epochs = sc[0].epochs if sc else None

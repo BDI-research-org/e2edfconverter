@@ -821,7 +821,7 @@ def assess_recording(row: dict, edf_path: Path | None, opts) -> dict:
         for ch in order:
             cm: dict = {"cal01_calibration": cal01_metric(ch), "raw_stream_extent": stream_extent_metric(ch, len(h.Segments))}
             crec = {"slot": ch.z, "label_ascii16": "".join(c for c in ch.label if 32 <= ord(c) < 127)[:16] if opts.include_labels else None,
-                    "calibration_source": ch.cal_source, "windows": []}
+                    "calibration_source": ch.cal_source, "rate_src_hz": (ch.seg_rates[0] if ch.seg_rates and math.isfinite(ch.seg_rates[0]) else None), "windows": []}
             ecg_expected = -1 if is_exact_ecg(ch.label) else 1
             # float32 precision of the converter's data type, computed independently
             sc0 = next((s for s in ch.scales if s not in (None, 0.0) and math.isfinite(s)), None)

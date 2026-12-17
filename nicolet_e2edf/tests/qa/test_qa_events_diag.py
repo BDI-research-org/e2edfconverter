@@ -293,7 +293,10 @@ def test_unscored_recording_has_no_hypnogram_findings(monkeypatch, tmp_path):
     c = build_case(tmp_path, [(0, 300)], EVS)
     edf, js = convert(monkeypatch, c)
     _, rec, _ = run_tool(monkeypatch, tmp_path, c, edf, js)
-    assert verdict(rec, "hypno.clock") == "CONSISTENT" and "nothing scored" in rec["checks"]["hypno.clock"]["note"]
+    for n in ("hypno.packets", "hypno.scorer", "hypno.first_section_only", "hypno.epoch_count_edf",
+              "hypno.partial_epoch", "hypno.clock"):
+        assert verdict(rec, n) == "UNASSESSABLE"          # absence of a hypnogram is never reported as consistent
+        assert "no_hypnogram_in_source" in rec["checks"][n]["reason"]
 
 
 # ----------------------------------------------------------------------------------------------
