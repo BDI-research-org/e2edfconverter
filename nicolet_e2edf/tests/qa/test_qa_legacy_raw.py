@@ -155,7 +155,8 @@ def test_remainder_bytes_and_undeclared_tail_are_flagged(tmp_path):
 
 
 def test_highest_location_id_that_is_not_the_largest_stream_is_flagged(tmp_path):
-    rec = run(build(tmp_path, ramp(200), extra_locs=[(9, 50_000, 600)], data_id=6))
+    rec = run(build(tmp_path, ramp(300), extra_locs=[(9, 50_000, 600)], data_id=6, fs=1))   # 100 s declared: not a stub
+    assert rec["stub"] is False
     assert rec["checks"]["LOCTAB"]["reason"] == "waveform_location_not_largest"
     # both decoders agree on the (wrong) location, so the second opinion alone would have said CONSISTENT
     assert rec["checks"]["READER"] == {"verdict": "CONSISTENT"}
@@ -172,7 +173,10 @@ def test_channel_calibration_label_and_count_checks(tmp_path):
     rec = run(build(tmp_path, ramp(), conv=[0.0, float("nan"), -1.0], names=["A", "A", ""], nch=2))
     reasons = set(rec["checks"]["CHAN"]["reason"].split(";"))
     assert {"conv_zero_silently_replaced_by_one", "conv_nonfinite_propagates_nan", "conv_negative",
-            "duplicate_label", "empty_label", "trace_count_differs_from_channel_count"} <= reasons
+            "duplicate_label", "empty_label"} <= reasons
+    # the header channel count is a metric, not a finding: neither converter reader uses nrChannels
+    assert "trace_count_differs_from_channel_count" not in reasons
+    assert rec["checks"]["CHAN"]["metrics"]["channels_field_differs"] is True
     assert rec["checks"]["READER"]["verdict"] in ("CONSISTENT", "MISMATCH")
 
 
@@ -233,8 +237,10 @@ def test_a_year_stored_since_1900_differs_between_the_two_converter_routes(tmp_p
     assert eeg["checks"]["DATE"]["metrics"]["converter_year"] == 2003
     assert e["checks"]["DATE"]["metrics"]["converter_year"] == 103
     assert "converter_year_differs_from_independent_year" in e["checks"]["DATE"]["reason"]
-    assert "converter_year_differs_from_independent_year" not in eeg["checks"]["DATE"]["reason"]
-    assert "year_stored_as_years_since_1900" in eeg["checks"]["DATE"]["reason"]
+    # the documented encoding (legacy_eeg.py:59-60) is informational: both decoders agree, so the .eeg route is clean
+    assert eeg["checks"]["DATE"]["verdict"] == "CONSISTENT"
+    assert eeg["checks"]["DATE"]["metrics"]["year_encoding"] == "years_since_1900"
+    assert "year_stored_as_years_since_1900" not in e["checks"]["DATE"]["reason"]
 
 
 def test_ambiguous_date_order_is_unassessable_not_consistent(tmp_path):
@@ -398,3 +404,165 @@ def test_legacy_eeg_route_converts_year_stored_since_1900_to_2003(tmp_path):
 def test_legacy_e_route_must_convert_year_stored_since_1900_like_the_eeg_route(tmp_path):
     head, sidecar = _convert(tmp_path, "y.e", 103)
     assert b"Startdate 01-FEB-2003" in head and sidecar["start_time"].startswith("2003-02-01")
+
+
+# ------------------------------------------- duplicate ids, tail, frame width, stubs, calibration --
+
+LOC1B = 27_000
+
+
+def add_duplicate_channel_table(path: Path, ntr: int = 2, fs: int = 4) -> Path:
+    """Append a SECOND location entry with id 1 (a different channel table): first-wins and last-wins decodes differ."""
+    img = bytearray(path.read_bytes())
+    struct.pack_into("<hhh", img, LOC1B, fs, ntr, ntr)
+    for i in range(ntr):
+        struct.pack_into("<6sH6sf7Hf3f", img, LOC1B + 6 + i * qa.TRACE_ENTRY, f"D{i + 1}".encode(), 0, b"Ref", 1.0,
+                         *([0] * 7), 1.0, 0, 0, 0)
+    n = struct.unpack_from("<h", img, 24_914 + 4)[0]
+    struct.pack_into("<hii", img, 24_914 + 6 + 10 * n, 1, LOC1B, 6 + ntr * qa.TRACE_ENTRY)
+    struct.pack_into("<h", img, 24_914 + 4, n + 1)
+    path.write_bytes(bytes(img))
+    return path
+
+
+def test_duplicate_channel_location_is_decoded_both_ways_and_reader_difference_is_unassessable(tmp_path):
+    """The converter keeps the LAST entry of a duplicated id (legacy_eeg.py:196), this tool kept the first."""
+    path = add_duplicate_channel_table(build(tmp_path, ramp(300), fs=1))
+    rec = run(path)
+    loctab = rec["checks"]["LOCTAB"]
+    assert {"duplicate_location_ids", "duplicate_used_id_extents_conflict"} <= set(loctab["reason"].split(";"))
+    assert loctab["metrics"]["dup_ids"] == [1] and loctab["metrics"]["dup_conflicting_used_ids"] == [1]
+    assert {"ntr", "names"} <= set(loctab["metrics"]["first_vs_last_wins_changes"])
+    # unaligned, the converter would look like it drops/relabels channels; aligned to its own resolution it agrees
+    assert rec["checks"]["READER"]["verdict"] == "UNASSESSABLE"
+    assert rec["checks"]["READER"]["reason"] == "duplicate_location_ids_converter_matches_last_wins_only"
+    assert "trace_count_differs" in rec["checks"]["READER"]["metrics"]["first_wins_reasons"]
+    first = qa.parse_layout(qa.Raw(path, 1 << 20))[0]
+    last = qa.parse_layout(qa.Raw(path, 1 << 20), "last")[0]
+    assert (first["ntr"], last["ntr"]) == (3, 2) and last["names"] == ["D1", "D2"]
+
+
+def test_a_reader_difference_that_survives_the_converter_aligned_decode_stays_a_mismatch(tmp_path, monkeypatch):
+    from nicolet_e2edf.nicolet import data as nd
+    path = add_duplicate_channel_table(build(tmp_path, ramp(300), fs=1))
+    real = nd.read_nervus_data
+    monkeypatch.setattr(nd, "read_nervus_data", lambda p, h, **kw: real(p, h, **kw) * 2)
+    reader = run(path)["checks"]["READER"]
+    assert reader["verdict"] == "MISMATCH" and reader["metrics"]["resolution"] == "last_wins_converter_aligned"
+    assert reader["reason"] == "first_window_samples_differ"
+    assert reader["metrics"]["sample_difference"]["kind"] == "per_channel_scale_only"
+
+
+def test_identical_duplicate_entries_change_nothing(tmp_path):
+    rec = run(build(tmp_path, ramp(300), fs=1, extra_locs=[(1, LOC1, 6 + 3 * qa.TRACE_ENTRY)]))
+    assert rec["checks"]["LOCTAB"]["metrics"]["first_vs_last_wins_changes"] == []
+    assert "duplicate_used_id_extents_conflict" not in rec["checks"]["LOCTAB"]["reason"]
+    assert rec["checks"]["READER"] == {"verdict": "CONSISTENT"}
+
+
+def test_tail_covered_by_another_location_is_not_undeclared(tmp_path):
+    payload = ramp(64).nbytes
+    covered = run(build(tmp_path, ramp(64), trailing=400, extra_locs=[(5, DATA0 + payload, 400)]))
+    assert covered["checks"]["TAIL"]["verdict"] == "CONSISTENT"
+    assert covered["checks"]["TAIL"]["metrics"]["covered_by_other_locations_bytes"] == 400
+    bare = run(build(tmp_path, ramp(64), name="bare.eeg", trailing=400))
+    tail = bare["checks"]["TAIL"]
+    assert tail["reason"] == "undeclared_trailing_bytes" and tail["metrics"]["tail_bytes"] == 400
+    assert tail["metrics"]["tail_zero_frame_fraction"] == 1.0            # zero padding, not waveform
+
+
+def test_tail_that_looks_like_waveform_is_recorded(tmp_path):
+    """Declared stream shorter than the samples really present: the tail has the waveform's roughness, not zeros."""
+    rec = run(build(tmp_path, ramp(400), name="w.eeg", loc_len_override=ramp(100).nbytes, fs=1))
+    m = rec["checks"]["TAIL"]["metrics"]
+    assert rec["checks"]["TAIL"]["reason"] == "undeclared_trailing_bytes"
+    assert m["tail_zero_frame_fraction"] == 0.0 and 0.2 < m["tail_roughness_vs_waveform"] < 5
+
+
+def interleaved_two_channel_file(tmp_path, name="w.eeg", frames=91):
+    """Samples interleaved for TWO channels while the header says three traces / two channels: the declared stream
+    length (364 B) is a whole number of 2-channel frames but not of 3-trace frames."""
+    t = np.arange(frames)
+    two = np.stack([np.sin(t / 15.0) * 3000, np.cos(t / 15.0) * 1000 + 5000], axis=1).astype("<i2").reshape(-1)
+    padded = np.concatenate([two, np.zeros(1, "<i2")]).reshape(-1, 3)
+    return build(tmp_path, padded, name=name, nch=2, loc_len_override=two.nbytes, fs=1)
+
+
+def test_frame_width_candidates_separate_a_width_error_from_a_benign_partial_frame(tmp_path):
+    rec = run(interleaved_two_channel_file(tmp_path), window_frames=48)
+    frame = rec["checks"]["FRAME"]
+    reasons = set(frame["reason"].split(";"))
+    assert {"remainder_bytes_discarded", "remainder_vanishes_with_channel_count_width",
+            "channel_count_width_decodes_smoother"} <= reasons
+    assert frame["metrics"]["remainder_if_width_channels"] == 0 and frame["metrics"]["stream_length_odd"] is False
+    assert frame["metrics"]["lag1_autocorr_channels"] > 0.9 > frame["metrics"]["lag1_autocorr_traces"] + 0.3
+    # a plain partial last frame with equal trace and channel counts carries no width suggestion
+    plain = run(build(tmp_path, ramp(), name="p.eeg", trailing=4, declared_extra=4))["checks"]["FRAME"]
+    assert plain["reason"] == "remainder_bytes_discarded" and "remainder_if_width_channels" not in plain["metrics"]
+
+
+def test_header_channel_count_difference_is_a_metric_not_a_verdict(tmp_path):
+    chan = run(build(tmp_path, ramp(), nch=2))["checks"]["CHAN"]
+    assert chan["verdict"] == "CONSISTENT"
+    assert chan["metrics"]["channels_field_differs"] is True and chan["metrics"]["traces_multiple_of_channels"] is False
+    assert run(build(tmp_path, ramp(), name="m.eeg", nch=1))["checks"]["CHAN"]["metrics"]["traces_multiple_of_channels"] is True
+
+
+def test_repeated_label_with_different_references_is_the_documented_convention(tmp_path):
+    path = build(tmp_path, ramp(), names=["Fp1", "Fp1", "Cz"])
+    raw = qa.Raw(path, 1 << 20)
+    layout, _ = qa.parse_layout(raw)
+    layout["refs"] = ["Ref", "AV", "Ref"]
+    chan = qa.check_chan(layout)
+    assert chan["verdict"] == "CONSISTENT" and chan["metrics"]["repeated_label_entries"] == 1
+    layout["refs"] = ["Ref", "Ref", "Ref"]
+    assert qa.check_chan(layout)["reason"] == "duplicate_label"
+    raw.close()
+
+
+def test_mult_field_is_counted_because_neither_reader_applies_it(tmp_path):
+    path = build(tmp_path, ramp())
+    img = bytearray(path.read_bytes())
+    struct.pack_into("<f", img, LOC1 + 6 + 6 + 2 + 6, 4.0)          # trace 0: mult = 4
+    path.write_bytes(bytes(img))
+    chan = run(path)["checks"]["CHAN"]
+    assert chan["metrics"]["mult_not_one"] == 1
+
+
+def test_sample_difference_kinds_separate_calibration_from_decoding():
+    layout = {"ntr": 2, "mult": [4.0, 4.0]}
+    ind = np.array([[1, 2], [3, 5], [7, 11]], np.float32)
+    assert qa.sample_difference(ind.T.copy(), ind, layout)["kind"] == "equal"
+    assert qa.sample_difference((ind * np.array([2.0, 3.0], np.float32)).T.copy(), ind, layout)["kind"] == "per_channel_scale_only"
+    assert qa.sample_difference((ind * 4).T.copy(), ind, layout)["kind"] == "equals_raw_x_conv_x_mult"
+    assert qa.sample_difference(ind[::-1].T.copy(), ind, layout)["kind"] == "different"
+    assert qa.sample_difference(ind.T[:1].copy(), ind, layout)["kind"] == "shape_differs"
+
+
+def test_stub_with_all_zero_frames_is_unassessable_but_a_long_one_is_a_width_mismatch(tmp_path):
+    zeros = np.zeros((40, 3), "<i2")                                # 40 frames at 4 Hz = 10 s: stub
+    stub = run(build(tmp_path, zeros, name="s.eeg"))
+    assert stub["stub"] is True and stub["duration_stratum"] == "lt_60s"
+    assert stub["checks"]["WIDTH"]["verdict"] == "UNASSESSABLE"
+    assert stub["checks"]["WIDTH"]["reason"] == "stub_mostly_all_zero_frames"
+    assert "WIDTH" not in stub["overall"].get("reasons", [])
+    long_ = run(build(tmp_path, np.zeros((400, 3), "<i2"), name="l.eeg"))
+    assert long_["stub"] is False and long_["checks"]["WIDTH"]["reason"] == "mostly_all_zero_frames"
+    # a manifest group ending in 'stub' marks a stub whatever its declared duration
+    assert run(build(tmp_path, np.zeros((400, 3), "<i2"), name="g.eeg"), group="legacy_eeg_stub")["stub"] is True
+
+
+def test_stub_waveform_location_not_largest_is_uninformative_not_a_finding(tmp_path):
+    stub = run(build(tmp_path, ramp(64), extra_locs=[(9, 50_000, 60)]))      # data = id 9, 10 frames: a stub; id 6 is larger
+    assert stub["stub"] is True
+    loctab = stub["checks"]["LOCTAB"]
+    assert loctab["verdict"] == "UNASSESSABLE" and loctab["reason"] == "stub_waveform_location_not_largest_uninformative"
+    assert loctab["metrics"]["not_largest_ignored_for_stub"] is True
+
+
+def test_cli_prints_a_check_by_stratum_table_with_masked_counts(tmp_path, capsys):
+    paths = [build(tmp_path, ramp(), name=f"s{i}.eeg") for i in range(2)]
+    paths += [build(tmp_path, ramp(400), name=f"l{i}.eeg", fs=1) for i in range(6)]
+    assert qa.main(["--manifest", str(manifest(tmp_path, paths)), "--out", str(tmp_path / "o"), "--no-reader"]) == 0
+    text = capsys.readouterr().out
+    assert "by stratum" in text and "SIZE.CONSISTENT\tstub\t<5" in text and "SIZE.CONSISTENT\tlong\t6" in text
