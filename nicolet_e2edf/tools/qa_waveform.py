@@ -1018,6 +1018,11 @@ def main(argv=None) -> int:
     print(f"restricted per-recording results: {a.out}/waveform.jsonl")
     required = ("edf_header_span", "edf_bounds_integrity", "physical_error", "ecg_polarity",
                 "unit_check", "clipping", "quantization", "repeat_padding", "digital_match")
+    for k in required:
+        unassessed = sum(n for (metric, verdict), n in agg.items()
+                         if metric == k and verdict.startswith(NA))
+        print(f"required metric {k}: mismatch={masked(agg[k, BAD])} "
+              f"assessed={masked(agg[k, OK] + agg[k, BAD])} unassessable={masked(unassessed)}")
     missing = [k for k in required if not (agg[k, OK] or agg[k, BAD])]
     print(f"EDF readable: {masked(edf_readable)} / {masked(len(rows))}")
     if not edf_readable or missing:

@@ -829,3 +829,11 @@ def test_json_annotation_keeps_label(tmp_path):
     payload = json.loads(out.with_suffix(".json").read_text())
     blob = json.dumps(payload["annotations"][0])
     assert "Anfall" in blob or "Seizure" in blob
+
+
+def test_gap_spanning_event_retains_source_duration(monkeypatch, tmp_path):
+    event = ev(90, label="Span", idstr="Span", seg=0, duration=70)
+    path, _ = run_convert(monkeypatch, tmp_path, _gap_segments(), [event])
+    _, _, tals = decode_tals(path)
+    [(_, onset, duration, *_)] = user_tals(tals)
+    assert (float(onset), float(duration)) == (90.0, 70.0)
