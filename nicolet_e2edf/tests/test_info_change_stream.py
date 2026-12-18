@@ -228,3 +228,33 @@ def test_static_tsinfo_table_must_also_be_complete() -> None:
     c2.place(TS_SECTION, bytes(short[: len(short) - 552]))
     with pytest.raises(ValueError, match="declares 2 entries"):
         hdr._read_tsinfo_packets(BytesIO(bytes(c2.image)), statics(), [], c2.index)
+
+
+def test_corrected_tsinfo_can_change_width_between_segments(tmp_path):
+    from nicolet_e2edf.nicolet.types import NervusHeader
+
+    first, second = ts_packet(["Fp1", "Fp2"]), ts_packet(["Fp1"])
+    c = build(first + second, cuts=[500], size=len(first),
+              extra_entries=info_entry(TS_GUID, len(first), len(second), frac=2.0))
+    c.place(3, b"".join(struct.pack("<ddd", OLE_BASE_DAYS + t / 86400, 0, 1)
+                       + bytes(128) for t in (1, 3)))
+    packets = statics(StaticPacket("SegmentStream", 3, "SegmentStream"))
+    with BytesIO(bytes(c.image)) as handle:
+        dynamic = hdr._read_dynamic_packets(handle, packets, c.index)
+        tables = hdr._read_tsinfo_packets(handle, packets, dynamic, c.index)
+        segments = hdr._read_segments(handle, packets, c.index, tables)
+    assert [len(seg.sampleCount) for seg in segments] == [2, 1]
+    header = NervusHeader(filename=tmp_path / "fixture.e", Segments=segments)
+    with pytest.raises(ValueError, match="channel identities"):
+        hdr._build_public_header(header)
+
+
+def test_zero_index_modern_parser_error_survives(tmp_path, monkeypatch):
+    path = tmp_path / "modern.e"
+    path.write_bytes(bytes(1024))
+    monkeypatch.setattr(hdr, "_read_static_packets", lambda _: statics())
+    monkeypatch.setattr(hdr, "_read_qi_index", lambda *_: {"indexIdx": 128, "nrEntries": 1})
+    monkeypatch.setattr(hdr, "_read_main_index", lambda *_: [MainIndexEntry(1, 64, 56, 56)])
+    monkeypatch.setattr(hdr, "_read_info_guids", lambda *_: [])
+    with pytest.raises(ValueError, match="56 is not a multiple"):
+        hdr.read_nervus_header(path)
