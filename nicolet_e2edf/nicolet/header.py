@@ -2082,6 +2082,28 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
             "filename": str(nrv_header.filename),
         }
 
+    first = nrv_header.Segments[0]
+    width = len(first.chName)
+    for segment in nrv_header.Segments:
+        if segment.chName != first.chName or segment.refName != first.refName:
+            raise ValueError("Segment channel identities or references change across TSInfo tables")
+        if any(values.shape != (width,) for values in
+               (segment.samplingRate, segment.scale, segment.sampleCount)):
+            raise ValueError("Segment sample geometry and calibration do not share channel slots")
+        if segment.eegOffset is not None and segment.eegOffset.shape != (width,):
+            raise ValueError("Segment offsets do not share channel slots")
+
+    ts_tables = nrv_header.TSInfoBySegment
+    if ts_tables and any(
+        [(e.label, e.activeSensor, e.refSensor) for e in table]
+        != [(e.label, e.activeSensor, e.refSensor) for e in ts_tables[0]]
+        for table in ts_tables[1:]
+    ):
+        raise ValueError("Segment TSInfo sensor identities change across waveform slots")
+
+    if not width:
+        raise ValueError("Segments have no channel table")
+
     sampling_rates = nrv_header.Segments[0].samplingRate
     on_mask = np.ones_like(sampling_rates, dtype=bool)
     if nrv_header.ChannelInfo and len(nrv_header.ChannelInfo) == len(sampling_rates):
@@ -2093,7 +2115,7 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
     matching_channels = np.where(match_mask)[0]
     if matching_channels.size == 0:
         match_mask = on_mask if np.any(on_mask) else np.ones_like(sampling_rates, dtype=bool)
-        matching_channels = np.arange(len(sampling_rates))
+        matching_channels = np.flatnonzero(match_mask)
 
     nrv_header.targetSamplingRate = target_sampling_rate
     nrv_header.matchingChannels = (matching_channels + 1).tolist()
@@ -2277,6 +2299,7 @@ def read_nervus_header(path: str | Path, *, include_qi_index2: bool = True):
                     and (file_size == 0 or qi_index_idx < file_size)
                 ):
                     main_index = _read_main_index(handle, qi_index_idx, nr_entries)
+                    modern_index_read = bool(main_index)
                     info_guids = _read_info_guids(handle, static_packets, main_index)
                     dynamic_packets = _read_dynamic_packets(handle, static_packets, main_index)
                     patient_info = _read_patient_info(handle, static_packets, main_index)
