@@ -70,7 +70,7 @@ def _u(data: bytes, fmt: str, off: int):
     return struct.unpack_from(fmt, data, off)[0]
 
 
-def _legacy_tables(data: bytes, size: int):
+def _legacy_tables(data: bytes, size: int, read_at=None):
     """`(info, None)` or `(None, reason)`: do the legacy tables parse the way legacy.py / legacy_eeg.py read them."""
     if size < LOC_TABLE + 6:
         return None, "file_shorter_than_location_table"
@@ -95,7 +95,10 @@ def _legacy_tables(data: bytes, size: int):
     try:
         fs, ntr, nch = (_u(data, "<h", loc1["start"] + 2 * i) for i in range(3))
     except _Short:
-        return {"locs": locs, "channel_block_in_prefix": False}, None
+        block = read_at(loc1["start"], 6) if read_at is not None else b""
+        if len(block) != 6:
+            return {"locs": locs, "channel_block_in_prefix": False}, None
+        fs, ntr, nch = struct.unpack("<hhh", block)
     if fs <= 0 or ntr <= 0:
         return None, "invalid_rate_or_trace_count"
     if loc1["start"] + 6 + ntr * 48 > size:
@@ -148,7 +151,7 @@ def _modern_attempt(data: bytes, size: int):
     return not flags, flags
 
 
-def classify_prefix(data: bytes, size: int, suffix: str) -> dict:
+def classify_prefix(data: bytes, size: int, suffix: str, *, read_at=None) -> dict:
     """Classify one file from a prefix ``data`` (the first ``len(data)`` bytes), its total ``size`` and its ``suffix``.
 
     Returns ``{"class": one of CLASSES, "flags": sorted list, "prefix_bytes": int}``. Pure: no I/O."""
@@ -167,7 +170,7 @@ def classify_prefix(data: bytes, size: int, suffix: str) -> dict:
             u24 = _u(data, "<I", 24) if size >= 28 else 0
             if u24:
                 flags.add("nonzero_u32_at_24_under_eeg_suffix")
-            return _legacy_class(data, size, flags, done, eeg=True)
+            return _legacy_class(data, size, flags, done, eeg=True, read_at=read_at)
         if size < 28:
             return done("unknown", {"shorter_than_28_bytes"})
         index24 = _u(data, "<I", 24)
@@ -191,14 +194,14 @@ def classify_prefix(data: bytes, size: int, suffix: str) -> dict:
             flags.add("qi_guard_pass")                # modern probable: a later reader exception still falls to legacy
             return done("modern")
         flags.add("qi_guard_fail")
-        return _legacy_class(data, size, flags, done, eeg=False)
+        return _legacy_class(data, size, flags, done, eeg=False, read_at=read_at)
     except _Short:
         return done("unknown", {"prefix_too_short"})
 
 
-def _legacy_class(data, size, flags, done, *, eeg: bool):
+def _legacy_class(data, size, flags, done, *, eeg: bool, read_at):
     try:
-        info, why = _legacy_tables(data, size)
+        info, why = _legacy_tables(data, size, read_at)
     except _Short:
         return done("unknown", {"prefix_too_short_for_location_table"})
     if info is None:
@@ -222,13 +225,13 @@ def classify_file(path: Path, prefix_bytes: int) -> dict:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 return {"class": "unreadable", "flags": ["not_a_regular_file"]}
-            with os.fdopen(fd, "rb", closefd=False) as handle:
-                data = handle.read(prefix_bytes)
+            data = os.pread(fd, prefix_bytes, 0)
+            return classify_prefix(data, st.st_size, path.suffix,
+                                   read_at=lambda offset, length: os.pread(fd, length, offset))
         finally:
             os.close(fd)
     except OSError as exc:
         return {"class": "unreadable", "flags": ["os_error_" + errno.errorcode.get(exc.errno or 0, "unspecified")]}
-    return classify_prefix(data, st.st_size, path.suffix)
 
 
 def main(argv=None) -> int:

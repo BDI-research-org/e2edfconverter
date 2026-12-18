@@ -140,16 +140,19 @@ def _clean(o):
 
 
 def _load_oracle():
-    try:
-        from nicolet_e2edf.tests.qa import edf_oracle  # type: ignore
-
-        return edf_oracle
-    except Exception:
-        p = Path(__file__).resolve().parent.parent / "tests" / "qa" / "edf_oracle.py"
-        spec = importlib.util.spec_from_file_location("_qa_edf_oracle", p)
+    # Load the QA checkout's oracle even when the pinned converter owns the package namespace.
+    name = "_qa_edf_oracle"
+    if name not in sys.modules:
+        path = Path(__file__).resolve().parent.parent / "tests" / "qa" / "edf_oracle.py"
+        spec = importlib.util.spec_from_file_location(name, path)
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
+        sys.modules[name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            del sys.modules[name]
+            raise
+    return sys.modules[name]
 
 
 class _Mem:
@@ -787,6 +790,7 @@ def assess_recording(row: dict, edf_path: Path | None, opts) -> dict:
             out["edf"] = {"n_signals": len(edf.sigs), "n_data_signals": len(edf.data_idx), "record_duration": edf.record_duration,
                           "n_records_header": edf.n_records_header, "n_records_by_size": edf.n_records, "kind": edf.plus}
         except Exception as exc:
+            edf = None
             edf_err = type(exc).__name__
             out["edf_status"] = "edf_unparseable:" + edf_err
     if edf is not None:
@@ -949,6 +953,7 @@ def main(argv=None) -> int:
     reasons: Counter = Counter()
     classes: Counter = Counter()
     status: Counter = Counter()
+    edf_readable = 0
     signal.signal(signal.SIGALRM, _alarm)
     t0 = time.time()
     with (a.out / "waveform.jsonl").open("x", encoding="utf-8") as fo:
@@ -974,6 +979,7 @@ def main(argv=None) -> int:
                         signal.alarm(0)
             fo.write(json.dumps(_clean(rec)) + "\n")
             status[rec["status"]] += 1
+            edf_readable += rec.get("edf_status") == "ok"
             if rec.get("edf_status") and rec["edf_status"] != "ok":
                 status["edf:" + rec["edf_status"]] += 1
             seen_bad, seen_ok = set(), set()
@@ -1010,6 +1016,13 @@ def main(argv=None) -> int:
         print(f"  {d}\t{masked(per_rec_mismatch[d])}\t{masked(per_rec_assessed[d])}\t(metrics: {', '.join(ms)})")
     print("note: denominators are the enriched manifest, not corpus prevalence; absolute calibration, ECG polarity truth and unit truth need vendor reference values")
     print(f"restricted per-recording results: {a.out}/waveform.jsonl")
+    required = ("edf_header_span", "edf_bounds_integrity", "physical_error", "ecg_polarity",
+                "unit_check", "clipping", "quantization", "repeat_padding", "digital_match")
+    missing = [k for k in required if not (agg[k, OK] or agg[k, BAD])]
+    print(f"EDF readable: {masked(edf_readable)} / {masked(len(rows))}")
+    if not edf_readable or missing:
+        print("INCOMPLETE: zero assessed metric denominators:", ", ".join(missing) or "none")
+        return 5
     return 0
 
 

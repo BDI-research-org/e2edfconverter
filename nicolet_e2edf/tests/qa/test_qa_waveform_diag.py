@@ -57,8 +57,9 @@ class Runner:
             em = self.tmp / f"em{self.n}.jsonl"
             em.write_text("".join(json.dumps(r) + "\n" for r in edf_map))
             argv += ["--edf-map", str(em)]
-        assert qw.main(argv) == 0
+        rc = qw.main(argv)
         stdout = self.cap.readouterr().out
+        assert rc == (5 if "INCOMPLETE:" in stdout else 0)
         recs = [json.loads(x) for x in (out / "waveform.jsonl").read_text().splitlines()]
         return recs, stdout, out
 
@@ -487,6 +488,14 @@ def test_channel_cap_puts_ecg_first(R):
 # bounded EDF decode equals the full independent oracle decode
 # ---------------------------------------------------------------------------------------------
 def test_bounded_edf_window_equals_full_oracle(R):
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("_unregistered_oracle", edf_oracle.__file__)
+    unregistered = importlib.util.module_from_spec(spec)
+    with pytest.raises(AttributeError, match="__dict__"):
+        spec.loader.exec_module(unregistered)
+    sys.modules.pop("_qa_edf_oracle", None)
     h, edf = R.build([rng_raw(80), rng_raw(80, seed=2)], scales=[0.5, 0.25], labels=["Fp1", "Cz"], fs=FS)
     full = edf_oracle.decode(edf)
     ef = qw.EdfFile(edf, qw._load_oracle(), qw.Budget(10**6))

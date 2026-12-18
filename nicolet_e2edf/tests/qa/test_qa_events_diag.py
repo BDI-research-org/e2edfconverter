@@ -575,3 +575,15 @@ def test_edf_read_is_bounded_by_record_cap(tmp_path):
     edf_writer.write_edf(edf, np.zeros((500, 1), np.float32), 1.0, ["C3"], None, recording_start=T0A, annotations=ev)
     out = qa_events.read_edf(edf, max_records=50, max_read=1 << 30)
     assert out["truncated"] is True and len(out["timekeepers"]) == 50
+
+
+def test_missing_event_cannot_steal_reordered_exact_tal():
+    from nicolet_e2edf.tools.qa_events import pair_events
+
+    expected = [
+        {"i": 0, "key": "same", "adj_on": 10.0, "dur": 4.0, "survives": True},
+        {"i": 1, "key": "same", "adj_on": 11.0, "dur": 1.0, "survives": True},
+        {"i": 2, "key": "same", "adj_on": 13.0, "dur": 2.0, "survives": True},
+    ]
+    observed = [{"onset": 13.0, "dur": 2.0}, {"onset": 11.0, "dur": 1.0}]
+    assert pair_events(expected, observed, {"same": [1, 0]}, 5.0) == {1: 1, 2: 0}

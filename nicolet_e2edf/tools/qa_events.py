@@ -35,7 +35,6 @@ The converter parsers are used for header geometry and are cross-checked against
 from __future__ import annotations
 
 import argparse
-import bisect
 import hashlib
 import json
 import math
@@ -331,6 +330,31 @@ def match_onsets(expected, got, tol=TOL_MS):
             pairs.append((i, hit))
     return {"pairs": pairs, "unmatched_expected": unmatched,
             "unmatched_got": [j for j in range(len(got)) if j not in used]}
+
+
+def pair_events(expected, observed, bucket, window):
+    """Reserve matching emitted TALs before considering temporal differences."""
+    pair, used = {}, set()
+    eligible = [e for e in expected if e["key"] is not None
+                and e["adj_on"] is not None and e["survives"]]
+    for tolerance, match_duration in ((TOL_MS, True), (TOL_MS, False), (window, False)):
+        for event in eligible:
+            if event["i"] in pair:
+                continue
+            candidates = [i for i in bucket.get(event["key"], ()) if i not in used
+                          and abs(observed[i]["onset"] - event["adj_on"]) <= tolerance
+                          and (not match_duration or abs(observed[i]["dur"] - event["dur"]) <= TOL_MS)]
+            if not candidates or (tolerance > TOL_MS and len(candidates) != 1):
+                continue
+            i = min(candidates, key=lambda j: abs(observed[j]["onset"] - event["adj_on"]))
+            if tolerance > TOL_MS and sum(
+                e["i"] not in pair and e["key"] == event["key"]
+                and abs(observed[i]["onset"] - e["adj_on"]) <= tolerance for e in eligible
+            ) != 1:
+                continue
+            pair[event["i"]] = i
+            used.add(i)
+    return pair
 
 
 def analyze_one(row: dict, args, hasher: Hasher) -> dict:
@@ -710,37 +734,8 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
             bucket[g["key"]].append(j)
         for k in bucket:
             bucket[k].sort(key=lambda j: edf_other[j]["onset"])
-        used = set()
-        order = sorted((e for e in expected), key=lambda e: (e["on"] if e["on"] is not None else
-                                                              (e["adj_on"] if e["adj_on"] is not None else 1e18)))
-        pair = {}
-        for e in order:
-            target = e["on"] if e["on"] is not None else e["adj_on"]
-            if target is None:
-                continue
-            cand = bucket.get(e["key"], []) if e["key"] is not None else list(range(len(edf_other)))
-            ons = [edf_other[j]["onset"] for j in cand]
-            p = bisect.bisect_left(ons, target) if e["key"] is not None else 0
-            best = None
-            if e["key"] is not None:
-                for lo, hi in ((p - 1, -1), (p, 1)):
-                    k, steps = lo, 0
-                    while 0 <= k < len(cand) and steps < 64:
-                        j = cand[k]
-                        if j not in used and abs(edf_other[j]["onset"] - target) <= window:
-                            if best is None or abs(edf_other[j]["onset"] - target) < abs(edf_other[best]["onset"] - target):
-                                best = j
-                            break
-                        k += hi
-                        steps += 1
-            else:
-                for j in cand:
-                    if j not in used and abs(edf_other[j]["onset"] - target) <= window and \
-                            (best is None or abs(edf_other[j]["onset"] - target) < abs(edf_other[best]["onset"] - target)):
-                        best = j
-            if best is not None:
-                used.add(best)
-                pair[e["i"]] = best
+        pair = pair_events(expected, edf_other, bucket, window)
+        used = set(pair.values())
         deltas, dur_err, on_wall = [], 0, 0
         wall0 = gm[0][0] if gm else None
         for e in expected:
@@ -808,7 +803,11 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
             flag(rec, "events_gap_not_applied", on_wall > 0)
         else:
             un(rec, "events.onset", "no_matched_events_with_defined_expected_onset")
-        chk(rec, "events.duration", "MISMATCH" if dur_err else "CONSISTENT", matched_with_duration_error=dur_err)
+        if pair:
+            chk(rec, "events.duration", "MISMATCH" if dur_err else "CONSISTENT",
+                matched=len(pair), matched_with_duration_error=dur_err)
+        else:
+            un(rec, "events.duration", "no_matched_events")
         flag(rec, "event_duration_error", dur_err > 0)
         max_on = max((g["onset"] for g in edf_other), default=0.0)
         if edf_dur is not None:

@@ -201,3 +201,17 @@ def test_cli_never_writes_next_to_the_originals(tmp_path):
     before = (sorted(p.name for p in tmp_path.iterdir()), path.read_bytes())
     sig.classify_file(path, sig.DEFAULT_PREFIX)
     assert (sorted(p.name for p in tmp_path.iterdir()), path.read_bytes()) == before
+
+
+def test_channel_block_beyond_prefix_uses_one_bounded_read(tmp_path, monkeypatch):
+    path = build(tmp_path, ramp(400), name="offset.eeg", fs=1)
+    original = sig.os.pread
+    requests = []
+
+    def tracked(fd, length, offset):
+        requests.append((length, offset))
+        return original(fd, length, offset)
+
+    monkeypatch.setattr(sig.os, "pread", tracked)
+    assert sig.classify_file(path, LOC1 + 2)["class"] == "eeg_long"
+    assert requests == [(LOC1 + 2, 0), (6, LOC1)]
