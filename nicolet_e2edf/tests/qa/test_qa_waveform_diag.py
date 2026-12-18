@@ -499,6 +499,7 @@ def test_bounded_edf_window_equals_full_oracle(R):
     h, edf = R.build([rng_raw(80), rng_raw(80, seed=2)], scales=[0.5, 0.25], labels=["Fp1", "Cz"], fs=FS)
     full = edf_oracle.decode(edf)
     ef = qw.EdfFile(edf, qw._load_oracle(), qw.Budget(10**6))
+    assert ef.n_records_header == ef.n_records == full.n_records_actual > 0
     doc = ef.window(3, 6, 10**6)
     for k, s in enumerate(doc.data_signals()):
         np.testing.assert_array_equal(s.digital, full.data_signals()[k].digital[3 * 8 : 6 * 8])

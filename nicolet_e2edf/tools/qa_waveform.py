@@ -320,6 +320,7 @@ class EdfFile:
         with path.open("rb") as fh:
             head = fh.read(256)
             budget.take(len(head))
+            self.n_records_header = int(head[236:244].decode("ascii").strip())
             ns = int(head[252:256].decode("ascii").strip())
             self.hb = int(head[184:192].decode("ascii").strip())
             if self.hb != 256 + 256 * ns or self.hb > self.size:
@@ -334,7 +335,6 @@ class EdfFile:
         self.rec_samples = sum(s.spr for s in self.sigs)
         self.record_bytes = self.rec_samples * 2
         self.n_records = (self.size - self.hb) // self.record_bytes if self.record_bytes else 0
-        self.n_records_header = int(doc.header["n_records"].strip())
         self.plus = doc.edfplus_kind
         self._cache: dict = {}
 
