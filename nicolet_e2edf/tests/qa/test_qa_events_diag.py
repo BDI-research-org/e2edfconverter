@@ -214,7 +214,7 @@ def test_hypno1_990_vs_2970_clock_detected_with_ratio(monkeypatch, tmp_path):
     blob = hypno_blob([(2, 30, i) for i in range(1, 100)] + [(2, 10, 100)])
     c = build_case(tmp_path, [(0, 2980)], hypno=[blob])
     edf, js = convert(monkeypatch, c)
-    _, rec, _ = run_tool(monkeypatch, tmp_path, c, edf, js)
+    _, rec, _ = run_tool(monkeypatch, tmp_path, c, edf, js, extra=("--attribute-extras",))
     clk = rec["checks"]["hypno.clock"]
     assert clk["verdict"] == "MISMATCH"
     assert clk["expected_over_emitted_onset_ratio_max"] == pytest.approx(3.0)
@@ -222,6 +222,8 @@ def test_hypno1_990_vs_2970_clock_detected_with_ratio(monkeypatch, tmp_path):
     assert rec["flags"]["hypno_clock_ratio_mismatch"]
     assert verdict(rec, "hypno.partial_epoch") == "MISMATCH"
     assert rec["checks"]["hypno.partial_epoch"]["present_on_fixed_grid"] is False
+
+    assert clk["epochs_matching_pinned_duration_times_index"] == clk["epochs"]
 
 
 def test_scorer_ignored_and_secondary_exported(monkeypatch, tmp_path):

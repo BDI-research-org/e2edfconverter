@@ -673,9 +673,12 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
                 ex["dedup_collision"] = bool(one)
             else:
                 ex["dedup_collision"] = False
-        # text key as the writer would emit it
+        # Default runs only need the emitted key. Attribution also needs the
+        # counterfactual key for filtered events with unchanged source text.
         for ex in expected:
             a = adj_obj.get(ex["i"])
+            if a is None and getattr(args, "attribute_extras", False):
+                a = items[ex["i"]]
             ex["key"] = None
             if a is not None and start_dt is not None and a.date is not None:
                 try:
@@ -685,7 +688,7 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
                     ex["key"] = hasher(body[:-2] if body.endswith(b"\x14\x00") else body)
                 except Exception:
                     ex["key"] = None
-            # the type class is the controlled vocabulary only
+        # the type class is the controlled vocabulary only
         vocab = set(getattr(hdr, "_EVENT_GUID_LABELS", {}).values())
         for ex in expected:
             ex["type_cls"] = ex["type"] if ex["type"] in vocab else "other"
@@ -779,6 +782,33 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
                 else:
                     dup_distinct += 1
         extra = len(edf_other) - len(used)
+        if getattr(args, "attribute_extras", False):
+            by_text = defaultdict(list)
+            for e in expected:
+                if e["key"] is not None:
+                    by_text[e["key"]].append(e)
+            classes = Counter()
+            for j, g in enumerate(edf_other):
+                if j in used:
+                    continue
+                candidates = by_text[g["key"]]
+                if not candidates:
+                    classes["no_source_writer_text_match"] += 1
+                    continue
+                signatures = set()
+                for e in candidates:
+                    wall = e["t"] - wall0 if e["t"] is not None and wall0 is not None else None
+                    clocks = [axis for axis, onset in (("data", e["adj_on"] if e["survives"] else e["on"]),
+                                                       ("wall", wall))
+                              if onset is not None and abs(onset - g["onset"]) <= TOL_MS]
+                    if clocks and abs(e["dur"] - g["dur"]) <= TOL_MS:
+                        policy = ("pinned_default_and_vendor" if e["vendor_survives"] else
+                                  "pinned_default_only" if e["survives"] else
+                                  "pinned_deduplicates" if e["dedup_collision"] else "pinned_filters")
+                        signatures.add("|".join((policy, e["type_cls"], e["cat"], "+".join(clocks))))
+                classes[next(iter(signatures)) if len(signatures) == 1 else
+                        "ambiguous_source_signature" if signatures else "source_text_only"] += 1
+            m["extra_tal_attribution"] = dict(classes)
         am = sorted(abs(d) for d in deltas)
         m["onset_matched"] = len(deltas)
         chk(rec, "events.count_vs_edf", "MISMATCH" if (miss_cls["unexplained_missing"] or extra or miss_cls["undated_not_written"]
@@ -979,6 +1009,13 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
                                   expected_over_emitted_onset_ratio_max=(round(max(ratios), 4) if ratios else None),
                                   expected_over_emitted_onset_ratio_min=(round(min(ratios), 4) if ratios else None),
                                   gaps_present=gaps_present, start_fraction_s=m.get("start_fraction_s"))
+                    if getattr(args, "attribute_extras", False):
+                        variable = [((i - 1) * d, RAW_STAGE_CLASS.get(s, str(s)[:3]), d)
+                                    for s, d, i in recs]
+                        detail["epochs_matching_pinned_duration_times_index"] = sum(
+                            variable[i][1] == got[j][1] and abs(variable[i][2] - got[j][2]) <= TOL_MS
+                            for i, j in match_onsets(variable, got)["pairs"])
+                        detail["non_grid_duration_epochs"] = sum(d != L for _, d, _ in recs)
                     flag(rec, "hypno_clock_ratio_mismatch", bool(ratios))
                     if fD == 1.0 and (not gaps_present or fW == 1.0):
                         chk(rec, "hypno.clock", "CONSISTENT" if stage_mis == 0 else "MISMATCH", **detail)
@@ -1058,6 +1095,7 @@ def main(argv=None) -> int:
     ap.add_argument("--edf-map", type=Path, default=None)
     ap.add_argument("--deadline", type=int, default=120, help="per-recording seconds")
     ap.add_argument("--variant", default="unlabelled")
+    ap.add_argument("--attribute-extras", action="store_true")
     ap.add_argument("--hypno-window", type=int, default=12, help="UNKNOWN packets examined after SLEEPSCOREINFOGUID (converter uses 9)")
     ap.add_argument("--hypno-index-clock", choices=("unknown", "wall", "data"), default="unknown",
                     help="vendor-confirmed meaning of hypnogram epoch indices when recorded gaps exist")

@@ -658,6 +658,22 @@ def window_metrics(ctx, ch: SourceChannel, esig, name: str, g0: int, n: int, exp
             M["quantization"] = res(OK, **vals)
         else:
             M["quantization"] = res(BAD, cls="edf_step_coarser_than_source_step", **vals)
+        if ctx.get("probe_window") is not None:
+            code = np.rint((exp - pmin) * den / span + esig.digmin)
+            actual = edig[comp]
+            at_rail = (actual == esig.digmin) | (actual == esig.digmax)
+            outside = (code < esig.digmin) | (code > esig.digmax)
+            source_counts = raw[:m][comp]
+            M["paired_extrema_probe"] = res(
+                OK, source_counts_min=int(source_counts.min()), source_counts_max=int(source_counts.max()),
+                source_physical_min=float(exp.min()), source_physical_max=float(exp.max()),
+                edf_observed_min=float(ep.min()), edf_observed_max=float(ep.max()),
+                edf_header_min=pmin, edf_header_max=pmax,
+                source_int16_rail_samples=int(((source_counts == I16_MIN) | (source_counts == I16_MAX)).sum()),
+                edf_rail_samples=int(at_rail.sum()), predicted_outside_codes=int(outside.sum()),
+                edf_rail_with_source_inside=int((at_rail & ~outside).sum()),
+                signed_scale=fit[0] if fit else None, offset=fit[1] if fit else None,
+                max_abs_err=emax, relative_error=rel, max_abs_err_lsb=emax / lsb, compared=nc)
         # ECG polarity: sign relation only (internal consistency); truth needs the vendor viewer
         if ECG_LIKE.match((src_label or "").strip()) or ECG_LIKE.match(esig.label.strip()):
             ss, es = skew(sp), skew(ep)
@@ -820,6 +836,9 @@ def assess_recording(row: dict, edf_path: Path | None, opts) -> dict:
     ctx = {"src_path": src, "h": h, "fsize": fsize, "budget": budget, "edf": edf, "min_run_s": opts.min_run_seconds, "max_window_bytes": opts.max_window_bytes}
     if edf:
         ctx["edf_data_pos"] = {id(s): i for i, s in enumerate(dsigs)}
+    if getattr(opts, "target_windows", False):
+        order = [ch for ch in order if ch.z == row["probe_slot"]]
+        ctx["probe_window"] = row["probe_window"]
     with src.open("rb") as fh:
         ctx["fh"] = fh
         for ch in order:
@@ -885,6 +904,8 @@ def assess_recording(row: dict, edf_path: Path | None, opts) -> dict:
                     cm["edf_length"] = res(OK, cls="record_rounding_tail_pad" if pad else None, edf_samples=edf_n, source_declared=ch.declared, pad_samples=pad, **tail)
             # windows
             for name, g0, n in plan_windows(ch, opts.windows, opts.window_seconds, opts.boundary):
+                if "probe_window" in ctx and name != ctx["probe_window"]:
+                    continue
                 try:
                     st, wm = window_metrics(ctx, ch, esig, name, g0, n, ecg_expected, ch.label)
                 except BudgetExceeded:
@@ -928,6 +949,7 @@ def main(argv=None) -> int:
     ap.add_argument("--manifest", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--edf-map", type=Path, help='JSONL {"id","edf"}; optional if the manifest rows carry "edf"')
+    ap.add_argument("--target-windows", action="store_true", help="measure only the manifest probe_slot and probe_window")
     ap.add_argument("--windows", type=int, default=3)
     ap.add_argument("--window-seconds", type=float, default=10.0)
     ap.add_argument("--no-boundary", dest="boundary", action="store_false")

@@ -573,3 +573,17 @@ def test_tool_never_writes_next_to_inputs(R):
     R.one(h, edf)
     after = sorted(p.name for p in h.filename.parent.iterdir()) + sorted(p.name for p in edf.parent.iterdir())
     assert before == after
+
+
+def test_repeated_faithful_extrema_trigger_rail_heuristic(R):
+    raw = np.tile(np.array([-1000, 1000], dtype="<i2"), 40)
+    h, edf = R.build([raw], scales=[0.5], labels=["Fp1"], fs=FS)
+    recs, _, _ = R.run([{"id": "test", "path": str(h.filename), "edf": str(edf),
+                        "probe_slot": 0, "probe_window": "start"}], extra=("--target-windows",))
+    rec = recs[0]
+    assert verdicts(rec, "clipping") == {"start": BAD}
+    assert verdicts(rec, "digital_match") == {"start": OK}
+    probe = wmetrics(rec, "paired_extrema_probe")["start"]
+    assert probe["source_int16_rail_samples"] == 0
+    assert probe["predicted_outside_codes"] == 0
+    assert probe["edf_rail_samples"] == probe["compared"]
