@@ -4,6 +4,41 @@
 
 -
 
+## 0.4.3rc1+bdi.1 (candidate, not approved for production)
+
+Built directly on `0.4.2+bdi.1`. Defect numbers refer to the converter QMS register in bdi-pipeline. A synthetic set of
+120 recordings that no defect touches (integer rates, contiguous segments, exactly representable ranges, in-range
+events) gives byte-identical EDF files.
+
+Changes to signal values, timing or channel identity:
+
+- Samples are encoded with the physical bounds stored in the header (AMP-1, AMP-2).
+- Fractional and changing sampling rates keep an exact time axis. Files whose channels cannot share a whole-second
+  record of at most 60 s are refused, as is a rate change between segments unless splitting or resampling (RATE).
+- Every non-zero calibration scale is applied; scales below 1e-8 were replaced by 1 (CAL-01).
+- Samples missing from the source no longer read as 0 uV. They and the end of a partial last record use the code closest
+  to 0 uV, and missing signal is annotated and counted (IO, PAD). A channel whose range excludes 0 uV has no such code.
+- ECG polarity follows the final label, so a recovered or numbered EKG is inverted like a native one (ECG-N1).
+- A channel whose label or reference changes between segments, or that is absent from one segment of a joined file, is
+  refused (CH-02, CH-N1).
+
+Changes to annotations:
+
+- Hypnogram stages use the nominal epoch grid (HYPNO-1). Multi-section and non-30 s hypnograms are read (HYPNO-03).
+- Events follow recorded samples across removed gaps, keep their distance before the first sample, and are not merged
+  when their text or duration differs. Each removed gap is annotated (EVENT, TIME).
+- Control characters, invalid durations and invalid dates no longer corrupt or misplace annotations (ANN, DATE-01).
+
+Changes to operation and metadata:
+
+- Any failed file gives a non-zero exit code. EDF and JSON are replaced only when complete.
+- Labels are unique as stored. The sidecar has per-channel rate, counts, source slot, polarity and processing.
+- Filters and resampling, when requested, are stable, segment-aware and recorded (DSP).
+
+Known limitations, unchanged: hypnogram placement across gaps, scorer choice and partial scores (a warning is given);
+records above 61,440 bytes; two-digit header years for 1899/1970 placeholder starts; the start's fractional second is only
+in the sidecar; patient identifiers and absolute paths are written as before.
+
 ## 0.4.2+bdi.1 (2026-12-01)
 
 First release of the BDI-maintained converter: the one converter BDI Pipeline and Computerome pin. It is
