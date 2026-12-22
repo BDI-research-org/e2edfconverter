@@ -245,7 +245,7 @@ def test_corrected_tsinfo_can_change_width_between_segments(tmp_path):
         segments = hdr._read_segments(handle, packets, c.index, tables)
     assert [len(seg.sampleCount) for seg in segments] == [2, 1]
     header = NervusHeader(filename=tmp_path / "fixture.e", Segments=segments)
-    with pytest.raises(ValueError, match="channel identities"):
+    with pytest.raises(ValueError, match="Segment 2 has 1 channel slots"):
         hdr._build_public_header(header)
 
 

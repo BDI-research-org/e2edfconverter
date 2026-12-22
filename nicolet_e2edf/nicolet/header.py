@@ -2131,11 +2131,10 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
             "filename": str(nrv_header.filename),
         }
 
-    first = nrv_header.Segments[0]
-    width = len(first.chName)
+    # A label or reference change between segments is refused at conversion, not here, so that
+    # the metadata of such a recording stays readable.
     for segment in nrv_header.Segments:
-        if segment.chName != first.chName or segment.refName != first.refName:
-            raise ValueError("Segment channel identities or references change across TSInfo tables")
+        width = len(segment.chName)
         if any(values.shape != (width,) for values in
                (segment.samplingRate, segment.scale, segment.sampleCount)):
             raise ValueError("Segment sample geometry and calibration do not share channel slots")
@@ -2348,7 +2347,6 @@ def read_nervus_header(path: str | Path, *, include_qi_index2: bool = True):
                     and (file_size == 0 or qi_index_idx < file_size)
                 ):
                     main_index = _read_main_index(handle, qi_index_idx, nr_entries)
-                    modern_index_read = bool(main_index)
                     info_guids = _read_info_guids(handle, static_packets, main_index)
                     dynamic_packets = _read_dynamic_packets(
                         handle, static_packets, main_index, fixed_qi_file_size=file_size

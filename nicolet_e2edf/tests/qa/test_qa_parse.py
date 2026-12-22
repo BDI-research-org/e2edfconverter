@@ -506,9 +506,10 @@ def test_ts01_float32_offset_fallback_heuristic_known_answer():
     assert e.eeg_offset != 2.5e9 and abs(e.eeg_offset) < 1e-6  # silently replaced by low-4-bytes-as-f32 garbage, pinned
 
 
-def test_ts01_truncated_table_is_shortened_silently_pinned_pr2_covers():
+def test_ts01_truncated_table_is_refused():
     buf = bytearray(_dyn_ts([256.0, 256.0, 256.0]))
-    assert len(hdr._parse_tsinfo_entries(bytes(buf[: len(buf) - 552]), 752, 760)) == 2  # declared 3
+    with pytest.raises(ValueError, match="declares 3 entries but holds only 2"):
+        hdr._parse_tsinfo_entries(bytes(buf[: len(buf) - 552]), 752, 760)
 
 
 @pytest.mark.skip(reason="needs Computerome: TS-01 population counts")
