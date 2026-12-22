@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 
 import numpy as np
@@ -137,6 +138,23 @@ def _format_float(value: float, length: int, decimals: int = 3) -> bytes:
     if len(text) > length:
         text = f"{int(value)}"
     return _pad(text, length)
+
+
+def _physical_bound(value: float, *, lower: bool) -> bytes:
+    """Choose the closest outward EDF bound that fits in eight ASCII bytes."""
+    if not np.isfinite(value):
+        raise ValueError("Physical bound cannot be represented in EDF")
+    exact = Decimal.from_float(float(value))
+    rounding = ROUND_FLOOR if lower else ROUND_CEILING
+    fields = []
+    for digits in range(8, 0, -1):
+        rounded = exact.quantize(Decimal(f"1e{exact.adjusted() - digits + 1}"), rounding=rounding)
+        compact = rounded.normalize()
+        fields.extend((field for field in (format(compact, "f"), str(compact))
+                       if len(field) <= 8 and np.isfinite(float(field))))
+    if not fields:
+        raise ValueError("Physical bound cannot be represented in EDF")
+    return _pad(min(fields, key=lambda field: abs(Decimal(field) - exact)), 8)
 
 
 def _channel_label(name: str, index: int) -> str:
@@ -418,21 +436,18 @@ def write_edf(
     # Build signal labels
     labels = [_channel_label(name, idx + 1) for idx, name in enumerate(ch_names)]
     
-    # Calculate physical ranges from actual data (per channel)
-    physical_min = np.array(
-        [np.min(d) if d.size > 0 else 0.0 for d in ch_arrays]
-    )
-    physical_max = np.array(
-        [np.max(d) if d.size > 0 else 1.0 for d in ch_arrays]
-    )
-
-    # EDF spec requires physical_min < physical_max (strictly less than).
-    # For constant signals (e.g., all zeros), add a tiny offset to max.
-    equal_mask = physical_min == physical_max
-    if np.any(equal_mask):
-        physical_max = np.where(equal_mask, physical_max + 1.0, physical_max)
-
-    physical_diff = np.maximum(physical_max - physical_min, 1.0)
+    # Encode against the exact bounds the EDF reader will parse.
+    limits = []
+    for data in ch_arrays:
+        lo, hi = (float(np.min(data)), float(np.max(data))) if data.size else (0.0, 1.0)
+        if lo == hi:
+            hi = max(lo + 1.0, float(np.nextafter(lo, np.inf)))
+        limits.append((_physical_bound(lo, lower=True), _physical_bound(hi, lower=False)))
+    min_fields, max_fields = map(list, zip(*limits, strict=True))
+    physical_min = np.asarray(min_fields, dtype=np.float64)
+    physical_diff = np.asarray(max_fields, dtype=np.float64) - physical_min
+    if np.any(physical_diff < 65535.0 / np.finfo(np.float64).max) or not np.all(np.isfinite(physical_diff)):
+        raise ValueError("Physical span cannot be represented in EDF")
 
     # Digital range: full 16-bit signed range
     digital_min = np.full(n_channels, -32768, dtype=np.int32)
@@ -447,7 +462,8 @@ def write_edf(
         # and digital range -32768 to 32767
         # This allows TAL bytes (0-127 ASCII) to be stored correctly
         physical_min = np.concatenate([physical_min, np.array([-1.0])])
-        physical_max = np.concatenate([physical_max, np.array([1.0])])
+        min_fields.append(_pad("-1", 8))
+        max_fields.append(_pad("1", 8))
         physical_diff = np.concatenate([physical_diff, np.array([2.0])])  # 1 - (-1) = 2
         digital_min = np.concatenate([digital_min, np.array([-32768], dtype=np.int32)])
         digital_max = np.concatenate([digital_max, np.array([32767], dtype=np.int32)])
@@ -466,9 +482,9 @@ def write_edf(
         # Physical dimension (8 bytes each)
         (["uV" for _ in range(n_channels)] + ["" for _ in range(total_channels - n_channels)], lambda text: _pad(text, 8)),
         # Physical minimum (8 bytes each)
-        (physical_min, lambda value: _format_float(float(value), 8)),
+        (min_fields, bytes),
         # Physical maximum (8 bytes each)
-        (physical_max, lambda value: _format_float(float(value), 8)),
+        (max_fields, bytes),
         # Digital minimum (8 bytes each)
         (digital_min, lambda value: _pad(str(int(value)), 8)),
         # Digital maximum (8 bytes each)
@@ -533,7 +549,7 @@ def write_edf(
 
                 # Stack from ch_arrays, never from data_uV: ch_arrays is the
                 # sanitised view (non-finite samples already replaced with 0.0)
-                # and is what physical_min/physical_max were derived from.
+                # and is what the physical bounds were derived from.
                 record_data = np.stack(
                     [ch_arrays[i][start_sample:end_sample] for i in range(n_channels)],
                     axis=1,
@@ -563,7 +579,7 @@ def write_edf(
 
                     # Scale to digital values
                     scaled = (
-                        (channel_data - physical_min[ch_idx]) * scales[ch_idx] + digital_min[ch_idx]
+                        (channel_data.astype(np.float64) - physical_min[ch_idx]) * scales[ch_idx] + digital_min[ch_idx]
                     )
                     signal = np.clip(np.rint(scaled), -32768, 32767).astype("<i2")
 

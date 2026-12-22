@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import types as _types
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -187,32 +186,9 @@ def _subunit_case(tmp_path, writer=write_edf):
     return x, doc
 
 
-@pytest.mark.xfail(strict=True, reason="EDF-03: physical_diff clamped to >=1.0 for ranges <1 uV: serialized bounds disagree with encoding -> amplitudes shrunk (factor=range)")
 def test_edf_subunit_range_decodes_to_true_amplitude(tmp_path):
     x, doc = _subunit_case(tmp_path)
     assert np.max(np.abs(doc.signals[0].physical - x[:, 0])) <= 0.001
-
-
-def test_edf_subunit_range_fixed_in_memory_reference_passes(tmp_path, monkeypatch):
-    """Mutation sanity: drop only the np.maximum(...,1.0) clamp -> same assertion passes."""
-    class _NP(_types.SimpleNamespace):
-        def __getattr__(self, k):
-            return getattr(np, k)
-
-        @staticmethod
-        def maximum(a, b):
-            return a if (np.isscalar(b) and b == 1.0) else np.maximum(a, b)
-
-    monkeypatch.setattr(edf_writer, "np", _NP())
-    x, doc = _subunit_case(tmp_path)
-    assert np.max(np.abs(doc.signals[0].physical - x[:, 0])) <= 0.001
-
-
-def test_edf_subunit_range_observed_shrink_factor_pinned(tmp_path):
-    x, doc = _subunit_case(tmp_path)
-    # decoded span / true span == range (0.2) because scale used diff=1.0
-    span = doc.signals[0].physical.max() - doc.signals[0].physical.min()
-    assert span == pytest.approx(0.2 * 0.2, rel=1e-3)
 
 
 def test_edf_constant_signal_gets_plus_one_range_pinned(tmp_path):
@@ -223,25 +199,25 @@ def test_edf_constant_signal_gets_plus_one_range_pinned(tmp_path):
     assert np.allclose(s.physical, 7.0)
 
 
-def test_edf_constant_extreme_float32_physmax_not_greater(tmp_path):
+def test_edf_constant_extreme_float32_has_valid_bounds(tmp_path):
     x = np.full((256, 1), 3.0e38, dtype=np.float32)
     p = _write(tmp_path, x, 256.0, annotations=[])
     s = oracle.decode(p).signals[0]
-    assert not (s.physmax > s.physmin)  # spec requires physmax > physmin: violated (documented)
+    assert s.physmin < s.physmax
+    assert s.physmin <= float(x[0, 0]) <= s.physmax
+    assert np.max(np.abs(s.physical - x[:, 0])) <= 0.5 * (s.physmax - s.physmin) / 65535
 
 
-@pytest.mark.xfail(strict=True, reason="EDF-03: >8-char physical bound (>=1e8) is truncated by _pad ('100000000'->'10000000'): serialized bound off by 10x")
 def test_edf_large_bound_not_truncated(tmp_path):
     x = np.linspace(0, 123456789.0, 256)[:, None]
     doc = oracle.decode(_write(tmp_path, x, 256.0, annotations=[]))
     assert doc.signals[0].physmax == pytest.approx(123456789.0, rel=1e-3)
 
 
-@pytest.mark.xfail(strict=True, reason="EDF-03: bounds serialized to 8 chars (-1234.5678 -> -1234.6) while data encoded with full-precision bounds: decode error > 0.5 LSB")
 def test_edf_serialized_bound_precision_exact_decode(tmp_path):
     x = np.linspace(-1234.5678, 1234.5678, 2048)[:, None]
     doc = oracle.decode(_write(tmp_path, x, 256.0, annotations=[]))
-    lsb = (x.max() - x.min()) / 65535
+    lsb = (doc.signals[0].physmax - doc.signals[0].physmin) / 65535
     assert np.max(np.abs(doc.signals[0].physical - x[:, 0])) <= 0.5 * lsb + 1e-9
 
 

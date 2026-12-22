@@ -215,10 +215,10 @@ def test_B_AMP_2_single_sample_channel_and_zero_length_pinned(tmp_path):
         edf_writer.write_edf(tmp_path / "zero.edf", np.zeros((0, 1)), 4.0, ["C1"])
 
 
-@xf("B-AMP-3 [EXT #134 x #136; parent AMP-2/CAL-01]: bounds with >8 characters are truncated by _pad: "
-    "a NEGATIVE bound <= -1e7 (9 chars) and a positive bound >= 1e8 are written 10x too small; CAL-01 admits "
-    "eeg_offset up to 1e9, so a valid large offset reaches this")
-@pytest.mark.parametrize("offset", [-2e7, 2e8])
+@pytest.mark.parametrize("offset", [
+    -2e7,
+    pytest.param(2e8, marks=xf("CAL-01: float32 source calibration loses precision at large offsets")),
+])
 def test_B_AMP_3_large_offset_bound_not_truncated_end_to_end(tmp_path, monkeypatch, offset):
     raw = np.array([0, 50, 100, 150], "<i2")
     h = ModernBuilder(tmp_path).build([raw], offsets=[offset], fs=4.0)
