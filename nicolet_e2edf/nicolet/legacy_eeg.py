@@ -161,6 +161,9 @@ def _read_annotations(
         else:
             logger.warning("Legacy annotation record of unknown type; it and all later records are not read")
             break
+    undated = sum(event.date is None for event in events)
+    if undated:
+        logger.warning("%d legacy annotation(s) without a valid date are left out of the EDF", undated)
     return events
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -361,10 +362,16 @@ def _pack_annotations(
     return [b"".join(record) for record in records]
 
 
+def partial_name(path: Path) -> Path:
+    """A temporary sibling. Its length does not depend on the target's, which may be at the limit."""
+    digest = hashlib.sha256(path.name.encode()).hexdigest()[:12]
+    return path.with_name(f".{digest}.{os.getpid()}.partial")
+
+
 @contextmanager
 def _replace_when_complete(path: Path):
     """Write beside the target and rename at the end, so an interruption leaves no partial EDF."""
-    partial = path.with_name(f".{path.name}.{os.getpid()}.partial")
+    partial = partial_name(path)
     try:
         with partial.open("wb") as handle:
             yield handle
@@ -420,7 +427,7 @@ def write_edf(
             ch_arrays = [data_uV[:, i] for i in range(n_channels)]
         else:
             ch_arrays = [np.asarray(d).ravel() for d in data_uV]
-            ch_arrays = [d if d.dtype == np.float64 else d.astype(np.float32) for d in ch_arrays]
+            ch_arrays = [d if d.dtype == np.float64 else d.astype(np.float32, copy=False) for d in ch_arrays]
 
     if n_channels != len(ch_names):
         raise ValueError("Channel-name list must match waveform column count")

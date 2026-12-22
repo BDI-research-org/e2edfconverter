@@ -66,9 +66,9 @@ def _channel_calibration(segment, channel_zero_based: int) -> tuple[float, float
     return scale, offset
 
 
-def _sample_dtype(header: NervusHeader, channels: Sequence[int]) -> type:
+def _sample_dtype(segments, channels: Sequence[int]) -> type:
     """float32 unless its spacing at some channel's largest value reaches 1/8 of an ADC step."""
-    for segment in header.Segments:
+    for segment in segments:
         for channel in channels:
             if channel < len(segment.sampleCount):
                 scale, offset = _channel_calibration(segment, channel)
@@ -416,10 +416,13 @@ def read_nervus_data(
     end_exclusive = min(end, total_samples)
     samples_requested = end_exclusive - beg_zero
     # Samples the header declares but the file does not hold stay NaN, never 0 uV.
+    # Only the segments this read touches: split mode reads one at a time.
+    first = int(np.searchsorted(cumulative_segment_lengths, beg_zero, side="right")) - 1
+    last = int(np.searchsorted(cumulative_segment_lengths, end_exclusive, side="left"))
     data = np.full(
         (len(zero_based_channels), samples_requested),
         np.nan,
-        dtype=_sample_dtype(header, zero_based_channels),
+        dtype=_sample_dtype(header.Segments[max(first, 0):last], zero_based_channels),
     )
     if _coalescing_enabled(coalesce_reads):
         return _read_nervus_data_coalesced(

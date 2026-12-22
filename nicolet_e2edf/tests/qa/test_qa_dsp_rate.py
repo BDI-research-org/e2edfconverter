@@ -705,3 +705,81 @@ def test_padn1_mutation_unclamped_scale_reference_passes(tmp_path):
     (tmp_path / "s2.edf").write_bytes(bytes(raw))
     s2 = decode(tmp_path / "s2.edf").data_signals()[0]
     assert np.max(np.abs(s2.physical - x)) < 1e-3
+
+
+# --------------------------------------------------------------------------- slow channels beside EEG
+def _slow_beside_eeg(n_segments, seconds, slow=1.0, fast=250.0):
+    counts = [int(round(seconds * fast)), int(np.ceil(seconds * slow))]
+    segs = [{"rates": [fast, slow], "counts": list(counts), "duration": seconds} for _ in range(n_segments)]
+    data = {1: np.zeros(counts[0] * n_segments, np.float32), 2: np.zeros(counts[1] * n_segments, np.float32)}
+    return segs, data, counts
+
+
+def _event_at(header, segment, offset):
+    from nicolet_e2edf.nicolet.types import EventItem
+    return EventItem(dateOLE=0.0, dateFraction=0.0, date=header.Segments[segment].date + timedelta(seconds=offset),
+                     duration=0.0, user="", GUID="", label="mark", IDStr="mark", segmentIndex=segment)
+
+
+def test_slow_channel_does_not_move_events_off_the_signal(tmp_path):
+    """1 Hz beside 250 Hz in 10.6 s segments: whole-sample counts overstate each segment by 0.4 s."""
+    segs, _, _ = _slow_beside_eeg(100, 10.6)
+    h = build_header(tmp_path, segs, ["C3", "SpO2"], seg_gap_s=5.0)
+    h.startDateTime, h.Events = h.Segments[0].date, [_event_at(h, 99, 1.0)]
+    marks = cli._export_events(h, vendor_style=False)
+    (mark,) = [e for e in marks if not (e.label or "").startswith("Recording gap")]
+    assert (mark.date - h.startDateTime).total_seconds() == pytest.approx(99 * 10.6 + 1.0, abs=1e-3)
+    assert sum(e.label == "Recording gap: 5.000 s removed" for e in marks) == 99
+
+
+def test_resampled_segment_keeps_its_length_beside_a_slow_channel(monkeypatch, tmp_path):
+    n1, n2 = 2500, 1300  # 10 s at 250 Hz, 2.6 s at 500 Hz
+    segs = [{"rates": [250.0, 1.0], "counts": [n1, 10]}, {"rates": [500.0, 1.0], "counts": [n2, 3]}]
+    data = {1: np.concatenate([tone(n1, 250.0, 10.0), tone(n2, 500.0, 10.0)]), 2: np.zeros(13, np.float32)}
+    out = convert(monkeypatch, tmp_path, segs, data, ["C3", "SpO2"], resample_to=100.0)
+    y = sig_by_label(decode(out), "C3").physical[1000:1260]
+    assert np.max(np.abs(y[20:-20] - tone(260, 100.0, 10.0)[20:-20])) < 2.0
+
+
+def test_segment_shorter_than_a_slow_sample_interval_is_not_an_absent_channel(monkeypatch, tmp_path):
+    segs = [{"rates": [250.0, 1.0], "counts": [250 * s, s]} for s in (60, 60)]
+    segs.insert(1, {"rates": [250.0, 1.0], "counts": [100, 0]})
+    data = {1: tone(250 * 120 + 100, 250.0, 5.0), 2: np.zeros(120, np.float32)}
+    assert convert(monkeypatch, tmp_path, segs, data, ["C3", "SpO2"]).exists()
+
+
+def test_highpass_leaves_a_too_slow_channel_unfiltered(monkeypatch, tmp_path, caplog):
+    data = {1: tone(2500, 250.0, 10.0), 2: np.arange(10, dtype=np.float32)}
+    out = convert(monkeypatch, tmp_path, [{"rates": [250.0, 1.0], "counts": [2500, 10]}], data, ["C3", "SpO2"], lowcut=0.5)
+    assert np.allclose(sig_by_label(decode(out), "SpO2").physical[:10], np.arange(10), atol=1e-3)
+    assert any("No high-pass applied to SpO2" in r.getMessage() for r in caplog.records)
+
+
+def test_resample_keeps_a_missing_tail_missing_and_refuses_a_hole():
+    x = tone(5000, 250.0, 10.0)
+    x[-1] = np.nan
+    y = cli._resample_vector(x, 250.0, 125.0)
+    assert len(y) == 2500 and np.isnan(y[-1]) and np.max(np.abs(y[20:-20] - tone(2500, 125.0, 10.0)[20:-20])) < 1.0
+    x[2000] = np.nan
+    with pytest.raises(RuntimeError, match="missing"):
+        cli._resample_vector(x, 250.0, 125.0)
+
+
+def test_split_reports_events_of_a_segment_without_samples(monkeypatch, tmp_path, caplog):
+    segs = [{"rates": [250.0], "counts": [n], "duration": n / 250.0} for n in (2500, 0, 2500)]
+    real = build_header
+
+    def with_event(*args, **kwargs):
+        h = real(*args, **kwargs)
+        h.Events = [_event_at(h, 1, 0.0)]
+        return h
+
+    monkeypatch.setitem(globals(), "build_header", with_event)
+    convert(monkeypatch, tmp_path, segs, {1: tone(5000, 250.0, 10.0)}, ["C3"], split_by_segment=True, seg_gap_s=10.0)
+    assert any("its 1 event(s) are not exported" in r.getMessage() for r in caplog.records)
+
+
+def test_output_name_at_the_file_system_limit(tmp_path):
+    out = tmp_path / ("n" * 251 + ".edf")
+    ew.write_edf(out, np.ones((128, 1), np.float32), 128.0, ["C3"])
+    assert out.exists() and len(list(tmp_path.iterdir())) == 1

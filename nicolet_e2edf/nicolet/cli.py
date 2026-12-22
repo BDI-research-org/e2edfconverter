@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from .data import read_nervus_data
-from .edf_writer import edf_labels, write_edf
+from .edf_writer import edf_labels, partial_name, write_edf
 from .header import canonical_event_text, normalize_events, read_nervus_header
 from .montage_recovery import (
     DIRECT_ID_NAME_SOURCES,
@@ -900,8 +900,14 @@ def _require_constant_identity(header, channels: Iterable[int]) -> None:
 def _require_continuous_channels(header, channels: Sequence[int]) -> None:
     """Refuse to join segments when a channel is absent from one: its later samples would move earlier."""
     for seg_idx, segment in enumerate(header.Segments or []):
-        counts = [int(segment.sampleCount[ch - 1]) for ch in channels if ch <= len(segment.sampleCount)]
-        absent = sum(count <= 0 for count in counts)
+        slots = [ch - 1 for ch in channels if ch <= len(segment.sampleCount)]
+        counts = [int(segment.sampleCount[slot]) for slot in slots]
+        # A slow channel legitimately has no sample in a segment shorter than its sample interval.
+        seconds = _segment_seconds(segment)
+        absent = sum(
+            count <= 0 and float(segment.samplingRate[slot]) * seconds >= 1.0
+            for slot, count in zip(slots, counts)
+        )
         if absent and absent < len(counts) and len(header.Segments) > 1:
             raise RuntimeError(
                 f"Segment {seg_idx + 1} has no samples for {absent} channel(s). Use --split-by-segment."
@@ -964,8 +970,12 @@ def _resample_waveform(waveform: np.ndarray, original_fs: float, target_fs: floa
     duration_seconds = n_samples / float(original_fs)
     if waveform.size == 0:
         return np.zeros((0, n_channels), dtype=waveform.dtype)
-    _refuse_missing(waveform)
     target_samples = max(int(round(duration_seconds * target_fs)), 1)
+    if np.isnan(waveform).any():
+        return np.stack(
+            [_resample_vector(waveform[:, i], original_fs, target_fs, target_samples) for i in range(n_channels)],
+            axis=1,
+        )
     if n_samples == 1:
         return np.repeat(waveform, target_samples, axis=0).astype(waveform.dtype, copy=False)
 
@@ -995,6 +1005,15 @@ def _resample_vector(
         return samples.astype(np.float32, copy=False)
     if len(samples) == 0:
         return np.full(target_samples, np.nan, dtype=np.float32)
+    present = len(samples) - int(np.argmin(np.isnan(samples)[::-1])) if np.isnan(samples[-1]) else len(samples)
+    if np.isnan(samples).all():
+        return np.full(target_samples, np.nan, dtype=np.float32)
+    if present < len(samples):
+        # The end is missing: resample what exists and leave the rest missing.
+        kept = min(int(present / len(samples) * target_samples), target_samples)
+        result = np.full(target_samples, np.nan, dtype=np.float32)
+        result[:kept] = _resample_vector(samples[:present], original_fs, target_fs, kept)
+        return result
     _refuse_missing(samples)
     if len(samples) == 1:
         return np.full(target_samples, float(samples[0]), dtype=np.float32)
@@ -1404,10 +1423,16 @@ def _filter_signals(
     """
     if lowcut is None and highcut is None and not notch:
         return data
+    if lowcut and all(lowcut >= rate / 2 for rate in rates):
+        raise ValueError(f"lowcut ({lowcut} Hz) is not below any channel's Nyquist frequency")
     result = data.copy() if isinstance(data, np.ndarray) else [np.array(vec) for vec in data]
     for vec, rate, label in zip(_columns(result), rates, labels):
         if _categorize_channel(label) == "Stimulus" or not vec.size:
             continue
+        channel_lowcut = lowcut
+        if lowcut and lowcut >= rate / 2:
+            logger.warning("No high-pass applied to %s: %g Hz is not below its Nyquist frequency", label, lowcut)
+            channel_lowcut = None
         missing = np.isnan(vec)
         edges = {0, vec.size, *(int(round(t * rate)) for t in join_seconds)}
         edges.update((np.flatnonzero(np.diff(missing)) + 1).tolist())
@@ -1415,7 +1440,7 @@ def _filter_signals(
         for begin, end in zip(bounds, bounds[1:]):
             if missing[begin]:
                 continue
-            part = _bandpass_filter(vec[begin:end].reshape(-1, 1), rate, lowcut, highcut)
+            part = _bandpass_filter(vec[begin:end].reshape(-1, 1), rate, channel_lowcut, highcut)
             vec[begin:end] = _notch_filter(part, rate, notch)[:, 0]
     return result
 
@@ -1428,7 +1453,7 @@ def _prefilter_text(
     parts = [f"RS:{source_rate:g}->{rate:g}Hz"] if source_rate != rate else []
     if _categorize_channel(label) != "Stimulus":
         nyquist = rate / 2
-        parts += [f"HP:{lowcut:g}Hz"] if lowcut else []
+        parts += [f"HP:{lowcut:g}Hz"] if lowcut and lowcut < nyquist else []
         parts += [f"LP:{highcut:g}Hz"] if highcut and highcut < nyquist else []
         parts += [f"N:{notch:g}Hz"] if notch and notch < nyquist else []
     return " ".join(parts)
@@ -1639,7 +1664,7 @@ def _write_json_sidecar(
     }
     
     sidecar_path = output_path.with_suffix(".json")
-    partial_path = sidecar_path.with_name(f".{sidecar_path.name}.{os.getpid()}.partial")
+    partial_path = partial_name(sidecar_path)
     try:
         partial_path.write_text(json.dumps(payload, indent=2, allow_nan=False))
         os.replace(partial_path, sidecar_path)
@@ -1736,13 +1761,20 @@ def _write_outputs(
 
 
 def _segment_seconds(segment: SegmentInfo) -> float:
-    """Length of a segment as written: its longest channel, or the stored duration without counts."""
+    """Length of a segment on the joined signal: that of its fastest channel.
+
+    Stored counts are whole samples, so a 1 Hz channel can overstate a segment by up to a second.
+    Taking the longest channel instead would add that error at every join.
+    """
     counts, rates = getattr(segment, "sampleCount", None), getattr(segment, "samplingRate", None)
     if counts is None or rates is None or not np.size(counts) or np.size(counts) != np.size(rates):
         return float(segment.duration)
     counts, rates = np.asarray(counts, dtype=float), np.asarray(rates, dtype=float)
-    usable = np.isfinite(rates) & (rates > 0)
-    return float(np.max(counts[usable] / rates[usable])) if usable.any() else float(segment.duration)
+    usable = np.isfinite(rates) & (rates > 0) & (counts > 0)
+    if not usable.any():
+        return 0.0
+    fastest = rates[usable].max()
+    return float(counts[usable & (rates == fastest)].max() / fastest)
 
 
 def _signal_time(moment: datetime, segments: Sequence[SegmentInfo], starts: Sequence[float]) -> float:
@@ -1769,7 +1801,7 @@ def _gap_events(segments: Sequence[SegmentInfo] | None, start_time: datetime | N
             continue
         gap = (after.date - before.date).total_seconds() - _segment_seconds(before)
         rates = [float(r) for r in np.atleast_1d(before.samplingRate) if r > 0]
-        tolerance = 1.5 / min(rates) if rates else 0.0  # stored durations round to a sample
+        tolerance = 1.5 / max(rates) if rates else 0.0  # stored durations round to a sample
         if gap < -tolerance:
             logger.warning("Segments overlap or are out of order; joined in stored order")
         elif gap > tolerance:
@@ -1859,7 +1891,9 @@ def _adjust_events_for_gaps(
             event_duration = event.duration
             if event_duration and np.isfinite(event_duration) and 0 < event_duration < 1e9:
                 end = event.date + timedelta(seconds=float(event_duration))
-                event_duration = _signal_time(end, segments, segment_starts) - onset
+                recorded = _signal_time(end, segments, segment_starts) - onset
+                # Zero is right for an event wholly inside a gap; negative means segments out of order.
+                event_duration = recorded if recorded >= 0 else event_duration
         adjusted.append(
             EventItem(
                 dateOLE=event.dateOLE,
@@ -1947,7 +1981,10 @@ def convert_file(
                 status_cb(f"read data (segment {seg_idx + 1}/{len(segments)})")
             seg_data, seg_rates = _read_segment_channels(input_path, nrv_header, channels, seg_idx)
             if not any(vec.size for vec in seg_data):
-                logger.warning("Segment %d has no samples; no file written for it", seg_idx + 1)
+                logger.warning(
+                    "Segment %d has no samples; no file written for it, and its %d event(s) are not exported",
+                    seg_idx + 1, len(_segment_events(nrv_header.Events, segment, seg_idx)),
+                )
                 continue
             present = [i for i, vec in enumerate(seg_data) if vec.size]
             if len(present) < len(seg_data):
