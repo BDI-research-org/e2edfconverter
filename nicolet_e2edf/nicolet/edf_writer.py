@@ -3,9 +3,10 @@ from __future__ import annotations
 import logging
 import os
 import re
+import unicodedata
 from collections.abc import Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 
@@ -20,6 +21,11 @@ _MONTH_ABBR = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN",
                "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 
 logger = logging.getLogger(__name__)
+
+_TRANSLITERATION = str.maketrans({
+    "Æ": "AE", "æ": "ae", "Ø": "OE", "ø": "oe", "Å": "AA", "å": "aa", "ß": "ss", "Đ": "D", "đ": "d",
+    "Ł": "L", "ł": "l",
+})
 
 _TAL_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 # Annotation bytes one record may need before later records take the overflow.
@@ -67,8 +73,14 @@ def _sanitize_subfield(text: str) -> str:
     Only printable ASCII 32-126 allowed, but spaces become underscores.
     """
     # Replace spaces with underscores per EDF+ spec
-    text = text.replace(" ", "_")
-    # Keep only printable ASCII (32-126), but we already replaced spaces
+    text = text.replace(" ", "_").translate(_TRANSLITERATION)
+    # Other accented letters keep their base letter; what has none becomes "_", never nothing,
+    # so that two different names do not become one.
+    text = "".join(
+        ch if ch.isascii() else "_"
+        for ch in unicodedata.normalize("NFKD", text)
+        if not unicodedata.combining(ch)
+    )
     cleaned = "".join(ch for ch in text if 32 <= ord(ch) <= 126)
     return cleaned or "X"
 
@@ -103,7 +115,7 @@ def _format_edfplus_patient(patient_meta: dict[str, str]) -> str:
         for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%m/%d/%Y", "%Y%m%d"):
             try:
                 dt = datetime.strptime(birthdate_raw, fmt)
-                birthdate = f"{dt.day:02d}-{_MONTH_ABBR[dt.month - 1]}-{dt.year}"
+                birthdate = f"{dt.day:02d}-{_MONTH_ABBR[dt.month - 1]}-{dt.year:04d}"
                 break
             except ValueError:
                 continue
@@ -111,6 +123,13 @@ def _format_edfplus_patient(patient_meta: dict[str, str]) -> str:
     # Patient name (use underscores for spaces)
     patient_name = _sanitize_subfield(patient_meta.get("PatientName", "X"))
     
+    # Shorten the free-text subfields, never the structure, to fit the 80-byte field
+    room = 80 - len(f" {sex} {birthdate} ")
+    if len(patient_code) + len(patient_name) > room:
+        logger.warning("Patient code and name shortened to fit the EDF header field")
+        patient_code = patient_code[: max(room - min(len(patient_name), 20), 1)]
+        patient_name = patient_name[: room - len(patient_code)]
+
     # Combine with single spaces as delimiters
     return f"{patient_code} {sex} {birthdate} {patient_name}"
 
@@ -124,7 +143,7 @@ def _format_edfplus_recording(recording_start: datetime, patient_meta: dict[str,
     - Unknown subfields use 'X'
     """
     # Format date as DD-MMM-YYYY
-    date_str = f"{recording_start.day:02d}-{_MONTH_ABBR[recording_start.month - 1]}-{recording_start.year}"
+    date_str = f"{recording_start.day:02d}-{_MONTH_ABBR[recording_start.month - 1]}-{recording_start.year:04d}"
     
     # Admin code (use study description or X)
     admin_code = _sanitize_subfield(
@@ -139,6 +158,7 @@ def _format_edfplus_recording(recording_start: datetime, patient_meta: dict[str,
     # Equipment identifier
     equipment = "nicolet-e2edf"
     
+    admin_code = admin_code[: 80 - len(f"Startdate {date_str}  {technician} {equipment}")]
     return f"Startdate {date_str} {admin_code} {technician} {equipment}"
 
 
@@ -381,6 +401,8 @@ def write_edf(
     - Recording identification starts with 'Startdate DD-MMM-YYYY'
     - EDF Annotations signal for events with time-keeping TAL per record
     """
+    if len(ch_names) + (annotations is not None) > 9999:
+        raise ValueError("EDF stores at most 9999 signals")
     # --- Normalise inputs to per-channel representation ---
     if isinstance(sfreq, (int, float)):
         # Scalar sfreq: data_uV must be 2D [samples, channels]
@@ -408,7 +430,7 @@ def write_edf(
     record_duration, samples_per_record = _record_layout(ch_sfreqs)
 
     patient_meta = patient_meta or {}
-    start = recording_start or datetime.utcnow()
+    start = recording_start or datetime.now(timezone.utc).replace(tzinfo=None)
 
     # EDF+ compliant patient identification field
     # Format: <code> <sex> <birthdate> <name> with underscores for spaces in subfields

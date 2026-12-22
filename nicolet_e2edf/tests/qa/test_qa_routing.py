@@ -121,21 +121,17 @@ def _legacy_looking_modern(tmp_path) -> Path:
     return p
 
 
-@pytest.mark.xfail(strict=True, reason="ROUTE-02: zero-index route B passed its guard (valid QI index, main index read) and a later "
-                                       "modern reader raised; `except Exception: pass` (header.py:2254) then lets a plausible legacy "
-                                       "table win, returning format nervus-legacy-e with legacy-decoded WRONG data instead of "
-                                       "surfacing the modern failure (distinct from PARSE-01, which is only the missing log line)")
 def test_route02_late_modern_failure_must_not_return_a_legacy_header(tmp_path, monkeypatch, no_ts_table):
     def boom(*a, **k):
         raise RuntimeError("MODERN-LATE-FAILURE-MARKER")
 
     monkeypatch.setattr(hdr, "_read_events", boom)
+    # The segment table is what makes a zero-index file modern; without it legacy stays possible.
+    monkeypatch.setattr(hdr, "_read_static_packets", lambda _h: [hdr.StaticPacket("SegmentStream", 9, "SegmentStream")])
     p = _legacy_looking_modern(tmp_path)
-    try:
-        _, h = hdr.read_nervus_header(p)
-    except Exception:
-        return                                              # loud failure is the acceptable behaviour
-    assert h.format != "nervus-legacy-e"
+    with pytest.raises(ValueError, match="could not be read") as info:
+        hdr.read_nervus_header(p)
+    assert "MODERN-LATE-FAILURE-MARKER" in str(info.value.__cause__)
 
 
 @pytest.mark.skip(reason="needs the real files: 5 catalogue-sampled .e with u32@24 == 0 whose modern tables parsed. Measure per file "

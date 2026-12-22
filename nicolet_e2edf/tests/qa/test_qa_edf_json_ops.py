@@ -251,7 +251,6 @@ def test_edf_fractional_rate_rejected_by_writer(tmp_path):
         write_edf(tmp_path / "f.edf", x, 256.4, ["C0"], recording_start=T0, annotations=[])
 
 
-@pytest.mark.xfail(strict=True, reason="EDF-N2: >80-char patient/recording fields truncated mid-way, losing sex/birthdate/name subfields -> invalid EDF+ identification")
 def test_edf_long_ids_keep_structured_subfields(tmp_path):
     p = _write(tmp_path, np.zeros((256, 1)) + np.arange(256)[:, None], 256.0, annotations=[],
                patient_meta={"PatientID": "P" * 100, "PatientName": "A B", "PatientSex": "F",
@@ -259,15 +258,6 @@ def test_edf_long_ids_keep_structured_subfields(tmp_path):
     doc = oracle.decode(p)
     assert len(doc.header["patient"].split()) >= 4
     assert doc.header["recording"].split()[0] == "Startdate" and len(doc.header["recording"].split()) >= 5
-
-
-def test_edf_unicode_is_silently_dropped_pinned(tmp_path):
-    p = _write(tmp_path, np.arange(256.0)[:, None], 256.0, names=["ØåFz"], annotations=[],
-               patient_meta={"PatientName": "Søren", "PatientID": "ID1"})
-    doc = oracle.decode(p)
-    assert doc.problems == []
-    assert doc.signals[0].label == "Fz"
-    assert doc.header["patient"].split()[3] == "Sren"
 
 
 def test_edf_labels_unique_after_truncation(tmp_path):
@@ -355,23 +345,6 @@ def _src(tmp_path, name="case.e"):
 
 
 # ---------------------------------------------------------------- OPS
-def test_ops_partial_batch_failure_exit_code_pinned(monkeypatch, tmp_path):
-    _fake_env(monkeypatch, tmp_path)
-    good, bad = _src(tmp_path, "good.e"), _src(tmp_path, "bad.e")
-    real = cli.convert_file
-
-    def _cf(inp, *a, **k):
-        if inp.name == "bad.e":
-            raise RuntimeError("boom")
-        return real(inp, *a, **k)
-
-    monkeypatch.setattr(cli, "convert_file", _cf)
-    rc = cli.main(["--in", str(good), str(bad), "--out", str(tmp_path / "out")])
-    assert (tmp_path / "out" / "good.edf").exists() and not (tmp_path / "out" / "bad.edf").exists()
-    assert rc == 0  # observed (defect OPS): partial failure reported as success
-
-
-@pytest.mark.xfail(strict=True, reason="OPS: exit code is 0 when >=1 file converted although others failed")
 def test_ops_partial_batch_failure_must_be_nonzero(monkeypatch, tmp_path):
     _fake_env(monkeypatch, tmp_path)
     good, bad = _src(tmp_path, "good.e"), _src(tmp_path, "bad.e")

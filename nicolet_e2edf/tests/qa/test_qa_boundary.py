@@ -230,8 +230,6 @@ def test_B_AMP_3_large_offset_bound_not_truncated_end_to_end(tmp_path, monkeypat
         f"offset {offset:g}: serialized bounds {sig.physmin_text!r}..{sig.physmax_text!r}; max decode error {err:g}")
 
 
-@xf("B-AMP-4 [EXT #134 (boundary); parent AMP-2]: EDF n_signals is a 4-char field; 10000 channels are written "
-    "as '1000' (and header_bytes accordingly) with no error; the writer must refuse")
 def test_B_AMP_4_channel_count_at_field_limit(tmp_path):
     ok = tmp_path / "ok.edf"
     edf_writer.write_edf(ok, np.zeros((2, 9999), np.float32), 1.0, [f"C{i}" for i in range(9999)])
@@ -368,8 +366,6 @@ def test_B_EDF_1_record_size_exactly_at_limit_with_annotation_signal(tmp_path):
     assert rb <= 61440, f"record size {rb} B exceeds the EDF+ 61,440 B limit by {rb - 61440} B (annotation signal)"
 
 
-@xf("B-EDF-2 [EXT #159; parent DATE-01]: years < 1000 (reachable from a corrupt OLE date, not clamped by _safe_posix_datetime) "
-    "are not zero-padded to 4 digits ('Startdate 02-JAN-5', patient birthdate '01-JAN-1'): invalid EDF+ identification")
 @pytest.mark.parametrize("where", ["recording", "birthdate"])
 def test_B_EDF_2_year_below_1000_is_four_digits(tmp_path, where):
     out = tmp_path / "y.edf"
@@ -838,9 +834,6 @@ def _plan_names(monkeypatch, cwd, args):
     return sorted(seen)
 
 
-@xf("B-OPS-1 [EXT #156; parent DISC-01]: colliding output names get a digest of str(source_path) (cli.py:1888), i.e. of the SPELLING of the path: "
-    "the same two sources named relatively vs absolutely produce different output file names, so a re-run with another spelling creates "
-    "a second set of EDFs instead of replacing the first")
 def test_B_OPS_1_collision_digest_must_not_depend_on_path_spelling(tmp_path, monkeypatch):
     for d in ("a", "b"):
         (tmp_path / d).mkdir()
@@ -954,9 +947,6 @@ def test_B_LEG_2_legacy_annotations_parse_pinned(tmp_path, mod):
     assert [e.annotation for e in ev] == ["note0", "note1"]
 
 
-@xf("B-LEG-2b [NEW; parent EVENT/RAW-02 legacy]: legacy _read_annotations stops at the first record type it does not know (`else: break`, "
-    "legacy.py:149 / legacy_eeg.py:152) although the section table declares more records: every later annotation is lost, with no "
-    "warning and no comparison of parsed vs declared record count. Whether unknown types occur in real legacy files needs a source census")
 @pytest.mark.parametrize("mod", [legacy, legacy_eeg], ids=["legacy", "legacy_eeg"])
 def test_B_LEG_2b_unknown_annotation_record_type_must_not_silently_truncate(tmp_path, mod, caplog):
     caplog.set_level(logging.WARNING)

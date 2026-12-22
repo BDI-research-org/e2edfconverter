@@ -487,9 +487,8 @@ def _read_patient_info(
             value = _read_double(handle)
             if prop_id in (7, 8):
                 # Convert OLE days to datetime
-                # A stored zero is Nicolet's "not set" (1899-12-30), not a birth date.
                 try:
-                    info[INFO_PROPS[prop_id - 1]] = _ole_to_datetime(value) if value else None
+                    info[INFO_PROPS[prop_id - 1]] = _ole_to_datetime(value)
                 except ValueError:
                     info[INFO_PROPS[prop_id - 1]] = None
             else:
@@ -2231,6 +2230,9 @@ def read_nervus_header(path: str | Path, *, include_qi_index2: bool = True):
                 file_size = filename.stat().st_size
             except OSError:
                 file_size = 0
+            static_packets: list[StaticPacket] = []
+            main_index: list[MainIndexEntry] = []
+            modern_error: Exception | None = None
             try:
                 static_packets = _read_static_packets(handle)
                 qi_index = _read_qi_index(handle, len(static_packets))
@@ -2292,8 +2294,11 @@ def read_nervus_header(path: str | Path, *, include_qi_index2: bool = True):
                     )
                     public_header = _build_public_header(header)
                     return public_header, header
-            except Exception:
-                pass
+            except Exception as exc:
+                if main_index and _lookup_static(static_packets, idstr="SegmentStream") is not None:
+                    raise ValueError("Nicolet tables were found but could not be read") from exc
+                modern_error = exc
+                logger.info("Reading as legacy Nicolet; modern tables failed: %s", exc)
             try:
                 from .legacy import read_legacy_header
 
@@ -2301,7 +2306,8 @@ def read_nervus_header(path: str | Path, *, include_qi_index2: bool = True):
             except Exception as exc:
                 raise ValueError(
                     "Unsupported legacy Nicolet file format (pre-ca. 2012)"
-                ) from exc
+                    + (f"; modern tables also failed: {modern_error}" if modern_error else "")
+                ) from (modern_error or exc)
             public_header = _build_public_header(legacy_header)
             return public_header, legacy_header
 

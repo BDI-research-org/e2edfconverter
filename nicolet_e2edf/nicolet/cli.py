@@ -8,7 +8,7 @@ import logging
 import os
 import re
 from fractions import Fraction
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -235,7 +235,9 @@ def _patient_meta_from_header(nrv_header) -> dict[str, str]:
     patient_sex = _SEX_GUID_MAP.get(sex_raw, sex_raw if sex_raw else "X")
 
     dob = info.get("DOB")
-    if dob is not None and hasattr(dob, "strftime"):
+    if isinstance(dob, datetime) and dob.date() == date(1899, 12, 30):
+        birthdate = ""  # stored zero: Nicolet's "not set"
+    elif dob is not None and hasattr(dob, "strftime"):
         birthdate = dob.strftime("%Y-%m-%d")
     else:
         birthdate = str(dob).strip() if dob else ""
@@ -293,17 +295,10 @@ def _discover_inputs(input_path: Path, glob_pattern: str) -> list[Path]:
         def _add(pattern: str) -> None:
             candidates.update(input_path.glob(pattern))
 
-        normalized = glob_pattern.lower()
-        if normalized.endswith(".e"):
-            _add(glob_pattern)
-            _add(glob_pattern[:-2] + ".eeg")
-        elif normalized.endswith(".eeg"):
-            _add(glob_pattern)
-            _add(glob_pattern[:-4] + ".e")
-        else:
-            # Treat the glob as a name/path filter, and always target .e/.eeg.
-            _add(f"{glob_pattern}.e")
-            _add(f"{glob_pattern}.eeg")
+        # The pattern filters names; both extensions are always read, in any letter case.
+        stem = re.sub(r"\.(e|eeg)$", "", glob_pattern, flags=re.IGNORECASE)
+        _add(f"{stem}.[eE]")
+        _add(f"{stem}.[eE][eE][gG]")
 
         return sorted(candidates)
     raise FileNotFoundError(f"Input path not found: {input_path}")
@@ -2096,6 +2091,7 @@ def main(argv: list[str] | None = None) -> int:
 
     candidate_outputs: dict[tuple[Path, Path | None], Path] = {}
     collisions: dict[Path, list[tuple[Path, Path | None]]] = {}
+    split = bool(getattr(args, "split_by_segment", False))
     for source_path, source_root in inputs_with_roots:
         candidate = _candidate_output_path(source_path, output_dir, source_root)
         key = (source_path, source_root)
@@ -2104,12 +2100,14 @@ def main(argv: list[str] | None = None) -> int:
 
     resolved_outputs: dict[tuple[Path, Path | None], Path] = {}
     for candidate, sources in collisions.items():
-        if len(sources) == 1:
+        # "x_seg1.e" would share an output name with segment 1 of "x.e".
+        parent = candidate.with_name(re.sub(r"_seg\d+$", "", candidate.stem) + candidate.suffix)
+        if len(sources) == 1 and not (split and parent != candidate and parent in collisions):
             resolved_outputs[sources[0]] = candidate
             continue
         for source_path, source_root in sources:
             digest = hashlib.sha1(
-                str(source_path).encode("utf-8"),
+                str(source_path.resolve()).encode("utf-8"),
                 usedforsecurity=False,
             ).hexdigest()[:8].upper()
             resolved_outputs[(source_path, source_root)] = candidate.with_name(
@@ -2153,6 +2151,9 @@ def main(argv: list[str] | None = None) -> int:
             title="nicolet-e2edf",
         )
 
+    existing = sum(path.exists() for path in resolved_outputs.values())
+    if existing:
+        logger.warning("%d existing output file(s) will be overwritten", existing)
     success = 0
     for source_path, source_root in inputs_with_roots:
         try:
@@ -2173,7 +2174,8 @@ def main(argv: list[str] | None = None) -> int:
             success += 1
         except Exception as exc:  # pragma: no cover - logged for CLI feedback
             logger.error("Failed to convert %s: %s", source_path, exc)
-    if success == 0:
+    if success < len(inputs_with_roots):
+        logger.error("%d of %d file(s) were not converted", len(inputs_with_roots) - success, len(inputs_with_roots))
         return 1
     return 0
 

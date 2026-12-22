@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import struct
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,6 +10,8 @@ from pathlib import Path
 import numpy as np
 
 from .types import EventItem, NervusHeader, SegmentInfo, TSEntry
+
+logger = logging.getLogger(__name__)
 
 _LEGACY_ANNOTATION_GUID = "{LEGACY-ANNOTATION}"
 _BYTES_PER_VALUE = 2
@@ -71,16 +74,17 @@ def _parse_date(date_parts: list[int]) -> tuple[int, int, int]:
         day, month, year = a, b, c
     else:
         day, month, year = a, b, c
-    return _normalize_year(year), max(1, min(12, month)), max(1, min(31, day))
+    return _normalize_year(year), month, day
 
 
-def _build_datetime(date_parts: list[int], time_parts: list[int]) -> datetime:
+def _build_datetime(date_parts: list[int], time_parts: list[int]) -> datetime | None:
+    """Return the stored time, or None when it is not a valid date."""
     try:
         year, month, day = _parse_date(date_parts)
         hour, minute, second = (time_parts + [0, 0, 0])[:3]
         return datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
-    except Exception:
-        return datetime(1970, 1, 1, tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 def _read_annotations(
@@ -155,6 +159,7 @@ def _read_annotations(
                 )
             )
         else:
+            logger.warning("Legacy annotation record of unknown type; it and all later records are not read")
             break
     return events
 
@@ -211,6 +216,9 @@ def read_legacy_header(path: str | Path) -> NervusHeader:
         _ = [_read_u16(handle) for _ in range(3)]
 
         start_dt = _build_datetime(start_date, start_time)
+        if start_dt is None:
+            logger.warning("Recording start is not a valid date; written as 1970-01-01")
+            start_dt = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
         loc1 = locs_by_id.get(1)
         if not loc1:

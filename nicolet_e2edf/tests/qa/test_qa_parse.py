@@ -197,7 +197,6 @@ def _assert_finds_uppercase(discover, root: Path) -> None:
     assert found == {"lower.e", "UPPER.E", "UPPER2.EEG", "lower2.eeg"}
 
 
-@pytest.mark.xfail(strict=True, reason="DISC-01: uppercase .E/.EEG are not discovered by the default '*.e' glob")
 def test_disc01_uppercase_extensions_discovered(tmp_path):
     _assert_finds_uppercase(cli._discover_inputs, tmp_path)
 
@@ -276,7 +275,6 @@ def _split_collision_setup(tmp_path, patch_cli):
     patch_cli["seg"] = lambda p, i: np.full((16, 1), 5.0 if p.stem == "rec" else 77.0, np.float32)
 
 
-@pytest.mark.xfail(strict=True, reason="DISC-01: generated _seg{N} split names are not part of collision detection; rec_seg1.e overwrites rec's segment 1")
 def test_disc01_split_name_collision(tmp_path, patch_cli):
     _split_collision_setup(tmp_path, patch_cli)
     out = tmp_path / "out"
@@ -286,7 +284,6 @@ def test_disc01_split_name_collision(tmp_path, patch_cli):
     assert len(list(out.glob("*.edf"))) == 3
 
 
-@pytest.mark.xfail(strict=True, reason="DISC-01/ops: exit code is 0 although some inputs failed; no failure manifest")
 def test_disc01_partial_batch_failure_exit_code(tmp_path, patch_cli):
     _touch(tmp_path / "in" / "good.e")
     _touch(tmp_path / "in" / "bad.e")
@@ -362,7 +359,6 @@ def test_parse01_eeg_suffix_with_non_legacy_content_is_loud(tmp_path):
         hdr.read_nervus_header(p)
 
 
-@pytest.mark.xfail(strict=True, reason="PARSE-01: zero-index .e silently falls back to the legacy parser; no log/warning of the swallowed modern error")
 def test_parse01_fallback_is_logged(tmp_path, monkeypatch, caplog):
     p = build_legacy(tmp_path / "x.e")
 
@@ -378,7 +374,6 @@ def test_parse01_fallback_is_logged(tmp_path, monkeypatch, caplog):
     )  # ... but the fallback must be recorded
 
 
-@pytest.mark.xfail(strict=True, reason="PARSE-01: when both parsers fail only the legacy error survives; the modern error is dropped")
 def test_parse01_modern_error_visible_when_both_fail(tmp_path, monkeypatch):
     p = tmp_path / "corrupt.e"
     p.write_bytes(bytes(4096))
@@ -809,30 +804,10 @@ def test_date01_truncation_never_rolls_over_midnight(tmp_path):
     assert e.recording.startswith("Startdate 31-DEC-2021")
 
 
-def test_date01_legacy_year_normalisation_differs_between_readers():
-    assert legacy._build_datetime([5, 5, 103], [1, 2, 3]).year == 103  # unnormalised, valid datetime!
-    assert legacy_eeg._build_datetime([5, 5, 103], [1, 2, 3]).year == 2003
-    assert legacy._build_datetime([5, 5, 21], [1, 2, 3]).year == legacy_eeg._build_datetime([5, 5, 21], [1, 2, 3]).year == 2021
-
-
-@pytest.mark.xfail(strict=True, reason="DATE-01: legacy.py leaves 100..1899 years unnormalised (103 -> year 103) unlike legacy_eeg.py (2003)")
 def test_date01_legacy_e_year_103_is_2003():
     assert legacy._build_datetime([5, 5, 103], [1, 2, 3]).year == 2003
 
 
-@pytest.mark.parametrize("mod", [legacy, legacy_eeg])
-def test_date01_legacy_clamping_and_epoch_fallbacks_pinned(mod):
-    ep = datetime(1970, 1, 1, tzinfo=UTC)
-    assert mod._build_datetime([5, 13, 2021], [1, 2, 3]) == datetime(2021, 12, 5, 1, 2, 3, tzinfo=UTC)  # month clamped
-    assert mod._build_datetime([5, 0, 2021], [1, 2, 3]) == datetime(2021, 1, 5, 1, 2, 3, tzinfo=UTC)  # month 0 -> 1
-    assert mod._build_datetime([0, 5, 2021], [1, 2, 3]) == datetime(2021, 5, 1, 1, 2, 3, tzinfo=UTC)  # day 0 -> 1
-    assert mod._build_datetime([31, 2, 2005], [1, 2, 3]) == ep  # impossible date -> epoch
-    assert mod._build_datetime([5, 5, 2021], [25, 2, 3]) == ep  # hour 25 -> epoch
-    assert mod._build_datetime([5, 5, 2021], [1, 2, 60]) == ep  # second 60 -> epoch
-    assert mod._build_datetime([15, 6, 2021], [8, 30, 45]) == datetime(2021, 6, 15, 8, 30, 45, tzinfo=UTC)
-
-
-@pytest.mark.xfail(strict=True, reason="DATE-01: impossible legacy date components are silently altered/replaced (month 13 -> December)")
 @pytest.mark.parametrize("mod", [legacy, legacy_eeg])
 def test_date01_legacy_impossible_date_not_silently_altered(mod):
     got = mod._build_datetime([5, 13, 2021], [1, 2, 3])
@@ -916,15 +891,15 @@ def test_id02_sex_mapping_and_unknown_guid():
     assert sx("") == "X"
 
 
-@pytest.mark.xfail(strict=True, reason="ID-02: unset DOB (OLE 0 -> 1899-12-30) is written as a real birthdate 30-DEC-1899")
 def test_id02_unset_dob_must_be_unknown(tmp_path):
     e = _meta_edf(tmp_path, {**SYNTH, "DOB": hdr._ole_to_datetime(0.0)})
     assert e.patient.split()[2] == "X"
 
 
-@pytest.mark.xfail(strict=True, reason="ID-02: invalid DOB timestamp (NaN -> epoch) is written as a real birthdate 01-JAN-1970")
 def test_id02_invalid_dob_must_be_unknown(tmp_path):
-    e = _meta_edf(tmp_path, {**SYNTH, "DOB": hdr._ole_to_datetime(float("nan"))})
+    with pytest.raises(ValueError):
+        hdr._ole_to_datetime(float("nan"))  # the patient reader stores None for it
+    e = _meta_edf(tmp_path, {**SYNTH, "DOB": None})
     assert e.patient.split()[2] == "X"
 
 
@@ -932,7 +907,6 @@ def _distinct_names_stay_distinct(sanitize_patient):
     return sanitize_patient("Søren") != sanitize_patient("Sren")
 
 
-@pytest.mark.xfail(strict=True, reason="ID-N1: non-ASCII characters in patient name are silently dropped (Soren->'Sren'); distinct patients can collide")
 def test_idn1_non_ascii_name_not_silently_dropped():
     assert _distinct_names_stay_distinct(edf_writer._sanitize_subfield)
 
