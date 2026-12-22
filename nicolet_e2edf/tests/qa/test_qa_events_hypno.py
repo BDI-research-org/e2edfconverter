@@ -14,6 +14,7 @@ import json
 import logging
 import struct
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -222,6 +223,40 @@ def test_hypno1_fixed_grid_is_written_to_disk(monkeypatch, tmp_path):
         (0.0, 30.0, "Sleep stage N2"), (30.0, 30.0, "Sleep stage N2"),
         (90.0, 10.0, "Sleep stage R"),
     ]
+
+
+def test_hypno1_only_changes_stage_onsets_with_skipped_index_and_gap(monkeypatch, tmp_path):
+    from nicolet_e2edf.tests.qa.edf_oracle import decode
+
+    scores = read_hypno([hypno_blob([(2, 30, 1), (2, 30, 2), (5, 10, 4)])])
+    segments = [seg(0, 50, 50), seg(80, 50, 50)]
+    events = [ev(85, "Marked event", "retained", duration=2, seg=1)]
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    patched = cli._sleep_stage_events
+
+    def original(scores, start):
+        return [replace(event, date=start + timedelta(seconds=(epoch.index - 1) * epoch.duration))
+                for epoch, event in zip(scores[0].epochs, patched(scores, start), strict=True)]
+
+    candidate_edf, _ = run_convert(monkeypatch, candidate, segments, events, scores, n_samples=100)
+    monkeypatch.setattr(cli, "_sleep_stage_events", original)
+    baseline_edf, _ = run_convert(monkeypatch, baseline, segments, events, scores, n_samples=100)
+    a, b = [decode(path) for path in (baseline_edf, candidate_edf)]
+    np.testing.assert_array_equal(a.data_signals()[0].digital, b.data_signals()[0].digital)
+    a_tals, b_tals = [user_tals(decode_tals(path)[2]) for path in (baseline_edf, candidate_edf)]
+
+    def stages(tals):
+        return sorted((float(onset), float(duration), texts[0])
+                      for _, onset, duration, texts in tals if texts[0].startswith("Sleep stage "))
+
+    assert stages(a_tals) == [(0, 30, "Sleep stage N2"), (30, 10, "Sleep stage R"), (30, 30, "Sleep stage N2")]
+    assert stages(b_tals) == [(0, 30, "Sleep stage N2"), (30, 30, "Sleep stage N2"), (90, 10, "Sleep stage R")]
+    assert [t for t in a_tals if not t[3][0].startswith("Sleep stage ")] == [
+        t for t in b_tals if not t[3][0].startswith("Sleep stage ")]
+    assert any("Marked event" in tal[3][0] and float(tal[1]) == 55 for tal in b_tals)
 
 
 def test_hypno1_uniform_20s_grid_stays_consistent():
