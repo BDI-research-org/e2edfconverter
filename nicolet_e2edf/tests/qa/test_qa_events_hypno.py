@@ -210,34 +210,23 @@ def _check_hypno1(fn):
     assert onsets[-1] == 2970.0
 
 
-def _ref_sleep_events(scores, start):
-    """Reference fix: fixed grid = score.epoch_duration."""
-    p = scores[0]
-    return [EventItem(0.0, 0.0, start + timedelta(seconds=(e.index - 1) * p.epoch_duration),
-                      float(e.duration), "", "", f"Sleep stage {e.stage}", "") for e in p.epochs]
-
-
-def test_hypno1_current_value_is_990():
-    """Pin the exact observed behaviour: final short epoch lands at 990 s, before epoch 99 (2940 s)."""
-    evs = cli._sleep_stage_events([sleep_info(_hypno1_fixture())], T0)
-    onsets = [(e.date - T0).total_seconds() for e in evs]
-    assert onsets[-1] == 990.0
-    assert onsets[-2] == 2940.0
-    assert onsets[-1] < onsets[-2]
-
-
-@pytest.mark.xfail(strict=True, reason="HYPNO-1: onset=(index-1)*epoch.duration puts a short final epoch (idx 100, 10 s) at 990 s instead of 2970 s; non-monotonic")
 def test_hypno1_final_short_epoch_on_fixed_grid():
     _check_hypno1(cli._sleep_stage_events)
 
 
-def test_hypno1_mutation_reference_passes():
-    _check_hypno1(_ref_sleep_events)
+def test_hypno1_fixed_grid_is_written_to_disk(monkeypatch, tmp_path):
+    scores = read_hypno([hypno_blob([(2, 30, 1), (2, 30, 2), (5, 10, 4)])])
+    path, _ = run_convert(monkeypatch, tmp_path, [seg(0, 100, 100)], [],
+                          sleep_scores=scores, n_samples=100)
+    assert [(float(o), float(d), t[0]) for _, o, d, t in user_tals(decode_tals(path)[2])] == [
+        (0.0, 30.0, "Sleep stage N2"), (30.0, 30.0, "Sleep stage N2"),
+        (90.0, 10.0, "Sleep stage R"),
+    ]
 
 
 def test_hypno1_uniform_20s_grid_stays_consistent():
-    """If ALL epochs share one duration the formula is correct (no defect for uniform grids)."""
-    evs = cli._sleep_stage_events([sleep_info([(1, 20, i) for i in range(1, 6)])], T0)
+    scores = read_hypno([hypno_blob([(1, 20, i) for i in range(1, 6)])])
+    evs = cli._sleep_stage_events(scores, T0)
     assert [(e.date - T0).total_seconds() for e in evs] == [0, 20, 40, 60, 80]
 
 

@@ -2108,7 +2108,9 @@ def _try_parse_hypno(data: bytes) -> SleepScoreInfo | None:
     # At least half of epochs should be 30-second epochs (last epoch may be shorter)
     if n_records >= 10 and thirty_count < n_records * 0.5:
         return None
-    return SleepScoreInfo(algorithm="", epoch_duration=30, epochs=epochs)
+    durations = {epoch.duration for epoch in epochs}
+    grid = durations.pop() if len(durations) == 1 else 30
+    return SleepScoreInfo(algorithm="", epoch_duration=grid, epochs=epochs)
 
 
 def _read_hypnogram(

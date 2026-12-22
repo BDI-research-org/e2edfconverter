@@ -1044,7 +1044,7 @@ def _sleep_stage_events(
     primary = sleep_scores[0]
     events: list[EventItem] = []
     for epoch in primary.epochs:
-        onset_s = (epoch.index - 1) * epoch.duration
+        onset_s = (epoch.index - 1) * primary.epoch_duration
         try:
             epoch_dt = recording_start + timedelta(seconds=onset_s)
         except (OverflowError, ValueError):
