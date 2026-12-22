@@ -364,7 +364,7 @@ def test_quantization_levels_lost_under_amp1_floor(R):
     raw = rng_raw(80, -3000, 3000, seed=3)
     raw[:16] = np.arange(16)  # consecutive counts in the start window
     h, edf = R.build([raw], scales=[1e-5], labels=["Fp1"], fs=FS)
-    rec, _ = R.one(h, edf)
+    rec, _ = R.one(h, inject_amp1(edf))
     q = wmetrics(rec, "quantization")["start"]
     assert q["verdict"] == BAD and q["cls"] == "distinct_levels_lost" and q["edf_levels"] < q["src_levels"]
 
