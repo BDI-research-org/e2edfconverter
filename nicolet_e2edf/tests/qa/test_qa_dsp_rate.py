@@ -480,7 +480,6 @@ def _write_scalar(path, rate, n, writer=None):
 
 
 @pytest.mark.parametrize("rate", [128.5, 127.5, 256.0001])
-@pytest.mark.xfail(strict=True, reason="RATE-1: write_edf accepts fractional Hz and mis-declares round(f) samples/s in 1 s records (dead guard _require_integer_sampling_rate never called); test_data_sanity.py:49 documents the same")
 def test_rate1_fractional_rate_rejected_or_timebase_exact(tmp_path, rate):
     n = int(round(rate * 100))
     try:
@@ -503,30 +502,18 @@ def test_rate1_mutation_guarded_writer_passes(tmp_path):
     assert _edf_timebase_ok(doc, 128.0, 12800)
 
 
-@pytest.mark.parametrize(
-    "rate,expected_spr,drift_s_per_h",
-    [(128.5, 128, 3600 * (128.5 / 128 - 1)), (127.5, 128, 3600 * (127.5 / 128 - 1)), (256.0001, 256, 3600 * (256.0001 / 256 - 1))],
-)
-def test_rate1_measure_declared_vs_true_rate_and_drift(tmp_path, rate, expected_spr, drift_s_per_h):
-    """Quantifies RATE-1 (current behaviour pinned): declared rate is round(f), record duration 1 s.
-    128.5: EDF says 128 Hz -> sample k is placed at k/128 instead of k/128.5: stretched by +0.39 %,
-           +14.06 s after 1 h, +337 s after 24 h; the last 0.5 samples/s are dropped (n_records is
-           computed from the unrounded rate but data is consumed 128/record).
-    127.5: spr 128 (banker's rounding): compressed by 0.39 %, -14.06 s/h, tail zero padded.
-    256.0001: 3.9e-7 relative: +1.4 ms/h, +34 ms/24 h (below any practical threshold)."""
-    n = int(round(rate * 100))
-    doc = _write_scalar(tmp_path / "m.edf", rate, n)
-    s = doc.data_signals()[0]
-    assert s.spr == expected_spr and float(doc.header["record_duration"]) == 1.0
-    declared = sig_rate(doc, s)
-    assert abs(3600 * (rate / declared - 1) - drift_s_per_h) < 1e-6  # drift accumulated vs true clock (sign: stretch)
-    if rate == 128.5:
-        stored = len(s.digital)
-        assert stored == 100 * 128 and n - stored == 50          # 50 source samples (0.39 s) lost per 100 s
-        assert abs(drift_s_per_h) > 14.0 and abs(drift_s_per_h * 24) > 337.0
+def test_rate1_fractional_minority_channel_keeps_exact_time_axis(tmp_path):
+    """2.5 Hz beside 256 Hz: a 2 s record holds whole samples of both; every sample is kept."""
+    fast, slow = tone(2560, 256.0, 5.0), np.arange(25, dtype=np.float32)
+    ew.write_edf(tmp_path / "m.edf", [fast, slow], [256.0, 2.5], ["FAST", "SLOW"], annotations=[])
+    doc = decode(tmp_path / "m.edf")
+    a, b = doc.data_signals()
+    assert float(doc.header["record_duration"]) == 2.0 and (a.spr, b.spr) == (512, 5)
+    assert sig_rate(doc, a) == 256.0 and sig_rate(doc, b) == 2.5
+    assert np.allclose(b.physical[:25], slow, atol=1e-3) and np.allclose(a.physical[:2560], fast, atol=1e-2)
+    with pytest.raises(ValueError, match="integer sampling rate"):
+        ew.write_edf(tmp_path / "x.edf", [fast, slow], [256.0, 2.50001], ["FAST", "SLOW"])
 
-
-@pytest.mark.xfail(strict=True, reason="RATE-1/RATE-04: a fractional-rate MINORITY channel bypasses the Fs guard (guard sees only the modal first-segment rate) and is written as round(f) Hz, losing samples and distorting time")
 def test_rate1_minority_fractional_channel_via_cli(monkeypatch, tmp_path):
     n_a, n_b = 256 * 100, int(128.5 * 100)  # ten channels at 256 Hz, one at 128.5 Hz
     labels = [f"E{i}" for i in range(4)] + ["SLOW"]
@@ -551,7 +538,6 @@ def _two_segment_case(rate1, rate2, secs=10):
     return segs, data, n1, n2
 
 
-@pytest.mark.xfail(strict=True, reason="RATE-2: rates change 256->128 between segments, default options write all samples at the FIRST segment rate (segment 2 time-compressed 2x); no error, no warning")
 def test_rate2_default_path_relabels_second_segment_rate(monkeypatch, tmp_path, caplog):
     segs, data, n1, n2 = _two_segment_case(256.0, 128.0)
     with caplog.at_level(logging.WARNING):
@@ -564,15 +550,6 @@ def test_rate2_default_path_relabels_second_segment_rate(monkeypatch, tmp_path, 
     declared_duration = len(doc.data_signals()[0].digital) / sig_rate(doc, doc.data_signals()[0])
     assert abs(declared_duration - true_duration) < 1.0 or caplog.records
     # observed: 15 s duration (n1+n2 = 3840 samples @256), no warning
-
-
-def test_rate2_default_path_observed_numbers(monkeypatch, tmp_path):
-    """Pins the observed (wrong) numbers so the lead can cite them."""
-    segs, data, n1, n2 = _two_segment_case(256.0, 128.0)
-    out = convert(monkeypatch, tmp_path, segs, data, ["A", "B"])
-    doc = decode(out)
-    s = doc.data_signals()[0]
-    assert s.spr == 256 and len(s.digital) // 256 == 15  # 15 s declared vs 20 s true
 
 
 def test_rate2_split_path_writes_each_segment_at_own_rate(monkeypatch, tmp_path):
@@ -595,7 +572,6 @@ def test_rate2_resample_branch_preserves_piecewise_time(monkeypatch, tmp_path):
     assert np.max(np.abs(y[10 * 128 + 40 : -40] - ref[10 * 128 + 40 : -40])) < 1.0
 
 
-@pytest.mark.xfail(strict=True, reason="RATE-2: native multi-rate path (some channels differ AND a minority channel changes rate over time) reads the whole channel at its first-segment rate and relabels segment 2")
 def test_rate2_minority_channel_changes_rate_native(monkeypatch, tmp_path):
     n1, n2 = 512 * 10, 512 * 10
     labels = ["FAST", "SLOW"]
@@ -612,7 +588,6 @@ def test_rate2_minority_channel_changes_rate_native(monkeypatch, tmp_path):
 
 
 # --------------------------------------------------------------------------- RATE-3
-@pytest.mark.xfail(strict=True, reason="RATE-3: split path declares channel 0's rate for every channel and zero-pads the rest to the longest channel (128/512 Hz channels -> 512 Hz data stored as 128 Hz, 4x duration)")
 def test_rate3_split_simultaneous_128_512(monkeypatch, tmp_path):
     n0, n1 = 128 * 10, 512 * 10
     data = {1: tone(n0, 128.0, 5.0), 2: tone(n1, 512.0, 5.0)}
@@ -626,38 +601,24 @@ def test_rate3_split_simultaneous_128_512(monkeypatch, tmp_path):
     # observed: both at 128 Hz, 40 s; LOW = 10 s of tone then 30 s of zeros; HIGH slowed 4x
 
 
-def test_rate3_split_observed_numbers(monkeypatch, tmp_path):
-    n0, n1 = 128 * 10, 512 * 10
-    data = {1: np.tile(tone(n0, 128.0, 5.0), 2), 2: np.tile(tone(n1, 512.0, 5.0), 2)}
-    segs = [{"rates": [128.0, 512.0], "counts": [n0, n1]}] * 2
-    convert(monkeypatch, tmp_path, segs, data, ["LOW", "HIGH"], split_by_segment=True)
-    doc = decode(tmp_path / "out_seg1.edf")
-    lo, hi = sig_by_label(doc, "LOW"), sig_by_label(doc, "HIGH")
-    assert lo.spr == hi.spr == 128 and len(lo.digital) == 5120  # 40 s declared vs 10 s true
-    assert np.allclose(lo.physical[n0 + 64 :], _digital_zero_physical(lo), atol=1e-6)  # 30 s of pad after 10 s of tone
-    # 4x slowed: 5 Hz tone at 512 Hz appears as 1.25 Hz at declared 128 Hz
-    assert abs(_gain(hi.physical / 100.0, 128.0, 1.25, 64) - 1.0) < 0.05
-
-
-def test_rate3_split_reordered_and_missing_channel_zero_fill(monkeypatch, tmp_path):
-    """Pins: a channel with sampleCount 0 in a segment is silently zero-filled in split mode."""
+def test_rate3_split_leaves_out_channel_without_samples(monkeypatch, tmp_path, caplog):
+    """A channel with sampleCount 0 in a segment is left out of that segment's file, with a warning."""
     n = 256 * 4
     data = {1: tone(n * 2, 256.0, 6.0), 2: np.concatenate([tone(n, 256.0, 3.0), np.zeros(0, np.float32)])}
     segs = [{"rates": [256.0, 256.0], "counts": [n, n]}, {"rates": [256.0, 256.0], "counts": [n, 0]}]
     convert(monkeypatch, tmp_path, segs, data, ["A", "B"], split_by_segment=True)
-    d2 = decode(tmp_path / "out_seg2.edf")
-    b = sig_by_label(d2, "B")
-    assert len(b.digital) == n and np.allclose(b.physical, 0.0, atol=0.05)
+    assert [s.label for s in decode(tmp_path / "out_seg1.edf").data_signals()] == ["A", "B"]
+    assert [s.label for s in decode(tmp_path / "out_seg2.edf").data_signals()] == ["A"]
+    assert any("no samples for 1 channel" in r.getMessage() for r in caplog.records)
 
 
-def test_rate04_split_partial_output_when_later_segment_fractional(monkeypatch, tmp_path):
-    """Ops: split guard runs per segment *after* earlier segment files were written
-    (cli.py:1644-1645): a fractional segment-2 rate raises RuntimeError and leaves seg1 behind."""
+def test_rate04_split_later_fractional_segment_is_exact(monkeypatch, tmp_path):
     segs = [{"rates": [256.0], "counts": [256 * 4]}, {"rates": [128.5], "counts": [514]}]
     data = {1: np.concatenate([tone(256 * 4, 256.0, 6.0), tone(514, 128.5, 6.0)])}
-    with pytest.raises(RuntimeError, match="integer Hz"):
-        convert(monkeypatch, tmp_path, segs, data, ["A"], split_by_segment=True)
-    assert (tmp_path / "out_seg1.edf").exists()
+    convert(monkeypatch, tmp_path, segs, data, ["A"], split_by_segment=True)
+    doc = decode(tmp_path / "out_seg2.edf")
+    s = doc.data_signals()[0]
+    assert sig_rate(doc, s) == 128.5 and np.allclose(s.physical[:514], data[1][1024:], atol=1e-2)
 
 
 # --------------------------------------------------------------------------- RATE-04
@@ -669,7 +630,6 @@ def test_rate04_all_channels_fractional_from_start_is_refused(monkeypatch, tmp_p
                 {1: tone(n, 128.5, 5.0), 2: tone(n, 128.5, 5.0)}, ["A", "B"])
 
 
-@pytest.mark.xfail(strict=True, reason="RATE-04: guard checks only first-segment Fs; all channels switching to a fractional rate in segment 2 passes and is written at the segment-1 integer rate with no error")
 def test_rate04_all_channels_change_to_fractional_in_segment2(monkeypatch, tmp_path):
     n1, n2 = 256 * 10, int(127.5 * 10)
     segs = [{"rates": [256.0, 256.0], "counts": [n1, n1]}, {"rates": [127.5, 127.5], "counts": [n2, n2]}]

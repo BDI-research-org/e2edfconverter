@@ -16,6 +16,7 @@ _MONTH_ABBR = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN",
                "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 
 _SFREQ_INT_TOL = 1e-6
+_MAX_RECORD_SECONDS = 60
 
 
 def _require_integer_sampling_rate(sfreq: float) -> int:
@@ -29,6 +30,23 @@ def _require_integer_sampling_rate(sfreq: float) -> int:
             "Use resampling to an integer Hz rate before writing."
         )
     return rounded
+
+
+def _record_layout(sfreqs: Sequence[float]) -> tuple[int, list[int]]:
+    """Return the shortest whole-second record holding whole samples of every channel.
+
+    Integer rates give 1 s records. A 2.5 Hz channel beside a 256 Hz one gives 2 s
+    records with 5 and 512 samples, so neither time axis is rounded.
+    """
+    for seconds in range(1, _MAX_RECORD_SECONDS + 1):
+        counts = [int(round(f * seconds)) for f in sfreqs]
+        if all(n > 0 and abs(f * seconds - n) <= _SFREQ_INT_TOL * seconds
+               for f, n in zip(sfreqs, counts)):
+            return seconds, counts
+    raise ValueError(
+        "EDF output requires an integer sampling rate in Hz or a rate with whole samples in "
+        f"a record of at most {_MAX_RECORD_SECONDS} s, got {sorted(set(sfreqs))}"
+    )
 
 
 def _sanitize_subfield(text: str) -> str:
@@ -313,7 +331,7 @@ def write_edf(
     https://www.edfplus.info/specs/edfplus.html
 
     Key EDF+ compliance features:
-    - Uses 1-second data records to stay well under size limits
+    - Uses 1-second data records (longer only when a fractional rate needs it)
     - Reserved field starts with 'EDF+C' (continuous recording)
     - Patient identification uses structured format: code sex birthdate name
     - Recording identification starts with 'Startdate DD-MMM-YYYY'
@@ -326,7 +344,7 @@ def write_edf(
             raise ValueError("EDF writer expects data shaped as [samples, channels]")
         n_samples, n_channels = data_uV.shape
         ch_arrays: list[np.ndarray] = [data_uV[:, i] for i in range(n_channels)]
-        ch_sfreqs: list[float] = [float(sfreq)] * n_channels
+        ch_sfreqs: list[float] = [float(_require_integer_sampling_rate(sfreq))] * n_channels
     else:
         # Per-channel sfreqs
         ch_sfreqs = [float(f) for f in sfreq]
@@ -340,8 +358,9 @@ def write_edf(
         raise ValueError("Channel-name list must match waveform column count")
     if n_channels == 0:
         raise ValueError("No channels to write")
-    if any(f <= 0 for f in ch_sfreqs):
-        raise ValueError("Sampling frequency must be positive for all channels")
+    if not all(np.isfinite(f) and f > 0 for f in ch_sfreqs):
+        raise ValueError("Sampling frequency must be a positive finite number for all channels")
+    record_duration, samples_per_record = _record_layout(ch_sfreqs)
 
     # Guard against NaN/Inf from upstream scaling to keep EDF ranges finite.
     for i in range(n_channels):
@@ -358,12 +377,6 @@ def write_edf(
     # EDF+ compliant recording identification field
     # Format: Startdate DD-MMM-YYYY <admin_code> <technician> <equipment>
     recording_field = _format_edfplus_recording(start, patient_meta)
-
-    # Use 1-second data records to stay well under EDF size limits.
-    # Each channel declares its own samples-per-record (= its Hz rounded to int),
-    # so mixed-rate signals are stored natively without upsampling.
-    record_duration = 1.0  # seconds per record
-    samples_per_record: list[int] = [max(1, int(round(f))) for f in ch_sfreqs]
 
     # Total recording duration driven by the longest channel.
     total_duration = max(

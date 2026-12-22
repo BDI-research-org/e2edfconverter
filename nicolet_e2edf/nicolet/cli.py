@@ -857,6 +857,20 @@ def _sampling_rate_variation(header, channels: Iterable[int]) -> tuple[bool, boo
     return mixed_across_channels, mixed_over_time
 
 
+def _require_constant_rates(header, channels: Iterable[int]) -> None:
+    """Refuse one continuous EDF signal for a channel whose rate changes over time.
+
+    An EDF signal has a single rate. Joining segments recorded at different rates
+    and labelling them with the first rate compresses or stretches later segments.
+    """
+    changed = [ch for ch in channels if _channel_rate_and_variation(header, ch - 1)[1]]
+    if changed:
+        raise RuntimeError(
+            f"Sampling rate changes between segments for {len(changed)} channel(s). "
+            "Use --split-by-segment or --resample-to."
+        )
+
+
 def _require_scipy_resample():
     try:
         from scipy.signal import resample_poly
@@ -1003,6 +1017,30 @@ def _read_segment_waveform(
         if vec.size:
             waveform[: vec.size, idx] = vec
     return waveform
+
+
+def _read_segment_channels(
+    input_path: Path,
+    header,
+    channels: list[int],
+    seg_idx: int,
+) -> tuple[list[np.ndarray], list[float]]:
+    """Read one segment as (samples, rate) per channel, each at that channel's own rate."""
+    segment = header.Segments[seg_idx]
+    rates = [float(segment.samplingRate[ch - 1]) for ch in channels]
+    counts = {int(segment.sampleCount[ch - 1]) for ch in channels}
+    if len(counts) == 1 and len(set(rates)) == 1:
+        waveform = _read_segment_waveform(input_path, header, channels, seg_idx)
+        return [waveform[:, i] for i in range(waveform.shape[1])], rates
+    data = []
+    for ch in channels:
+        window = _segment_sample_window(header, ch - 1, seg_idx)
+        if window is None:
+            data.append(np.zeros(0, dtype=np.float32))
+        else:
+            data.append(read_nervus_data(
+                input_path, header, channels=[ch], begsample=window[0], endsample=window[1])[0])
+    return data, rates
 
 
 def _segment_events(
@@ -1622,6 +1660,10 @@ def convert_file(
     ecg_indices = _ecg_channel_indices(channel_labels)
     recovered_channel_labels = _recover_channel_labels_from_montage(nrv_header, channel_labels)
     mixed_across_channels, mixed_over_time = _sampling_rate_variation(nrv_header, channels)
+    if resample_to is not None:
+        _require_integer_output_rate(float(resample_to), context="Resample target")
+    if resample_to is None and not split_by_segment:
+        _require_constant_rates(nrv_header, channels)
     if resample_to is not None and mixed_over_time:
         logger.warning(
             "Sampling rates vary across segments; resampling is applied per segment."
@@ -1635,28 +1677,43 @@ def convert_file(
         for seg_idx, segment in enumerate(segments):
             if status_cb:
                 status_cb(f"read data (segment {seg_idx + 1}/{len(segments)})")
-            seg_waveform = _read_segment_waveform(input_path, nrv_header, channels, seg_idx)
-            seg_fs = fs
-            if segment.samplingRate is not None and segment.samplingRate.size:
-                ch0 = channels[0] - 1
-                if ch0 < len(segment.samplingRate):
-                    seg_fs = float(segment.samplingRate[ch0])
-            if resample_to is None:
-                _require_integer_output_rate(seg_fs, context=f"Segment {seg_idx + 1}")
+            seg_data, seg_rates = _read_segment_channels(input_path, nrv_header, channels, seg_idx)
+            if not any(vec.size for vec in seg_data):
+                logger.warning("Segment %d has no samples; no file written for it", seg_idx + 1)
+                continue
+            present = [i for i, vec in enumerate(seg_data) if vec.size]
+            if len(present) < len(seg_data):
+                logger.warning(
+                    "Segment %d has no samples for %d channel(s); they are left out of its file",
+                    seg_idx + 1, len(seg_data) - len(present),
+                )
+            seg_data = [seg_data[i] for i in present]
+            seg_rates = [seg_rates[i] for i in present]
+            seg_labels = [recovered_channel_labels[i] for i in present]
+            seg_ecg = [k for k, i in enumerate(present) if i in ecg_indices]
             if resample_to is not None:
                 if status_cb:
                     status_cb(f"resample (segment {seg_idx + 1}/{len(segments)})")
-                seg_waveform = _resample_waveform(seg_waveform, float(seg_fs), float(resample_to))
-                seg_fs = float(resample_to)
+                seg_data = [
+                    _resample_vector(vec, rate, float(resample_to)) if vec.size else vec
+                    for vec, rate in zip(seg_data, seg_rates)
+                ]
+                seg_rates = [float(resample_to)] * len(seg_data)
             if lowcut is not None or highcut is not None:
                 if status_cb:
                     status_cb(f"bandpass filter (segment {seg_idx + 1}/{len(segments)})")
-                seg_waveform = _bandpass_filter(seg_waveform, float(seg_fs), lowcut, highcut)
+                seg_data = [
+                    _bandpass_filter(vec.reshape(-1, 1), rate, lowcut, highcut)[:, 0] if vec.size else vec
+                    for vec, rate in zip(seg_data, seg_rates)
+                ]
             if notch is not None and notch > 0:
                 if status_cb:
                     status_cb(f"notch filter (segment {seg_idx + 1}/{len(segments)})")
-                seg_waveform = _notch_filter(seg_waveform, float(seg_fs), notch)
-            seg_waveform = _apply_ecg_polarity_correction(seg_waveform, ecg_indices)
+                seg_data = [
+                    _notch_filter(vec.reshape(-1, 1), rate, notch)[:, 0] if vec.size else vec
+                    for vec, rate in zip(seg_data, seg_rates)
+                ]
+            seg_data = _apply_ecg_polarity_correction(seg_data, seg_ecg)
 
             segment_events = _segment_events(nrv_header.Events, segment, seg_idx)
             if vendor_style:
@@ -1673,9 +1730,9 @@ def convert_file(
                 status_cb(f"write edf (segment {seg_idx + 1}/{len(segments)})")
             write_edf(
                 segment_output,
-                seg_waveform,
-                seg_fs,
-                recovered_channel_labels,
+                seg_data,
+                seg_rates,
+                seg_labels,
                 patient_meta,
                 recording_start=segment_start,
                 annotations=segment_events,
@@ -1686,9 +1743,9 @@ def convert_file(
                 _write_json_sidecar(
                     segment_output,
                     source_path=input_path,
-                    sampling_rate=seg_fs,
-                    channel_labels=recovered_channel_labels,
-                    sample_count=seg_waveform.shape[0],
+                    sampling_rate=seg_rates[0],
+                    channel_labels=seg_labels,
+                    sample_count=max(vec.size for vec in seg_data),
                     start_time=segment_start,
                     events=segment_events,
                     nrv_header=nrv_header,

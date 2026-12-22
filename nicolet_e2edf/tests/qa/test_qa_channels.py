@@ -351,7 +351,6 @@ def _prop_zero_count_not_zero_trace(tmp_path, monkeypatch):
     assert "Pz" not in by or np.any(by["Pz"] != 0)
 
 
-@pytest.mark.xfail(strict=True, reason="CH-N1: split-by-segment zero-fills a channel with no samples in that segment and keeps its label (EDF+JSON)")
 def test_CHN1_absent_channel_zero_filled_in_split(tmp_path, monkeypatch):
     _prop_zero_count_not_zero_trace(tmp_path, monkeypatch)
 
@@ -466,12 +465,10 @@ def _prop_mixed_split_durations(tmp_path, monkeypatch, **kw):
             assert len(v) / spr == pytest.approx(4.0), (seg, label, len(v) / spr)
 
 
-@pytest.mark.xfail(strict=True, reason="CH-N4 (cross-ref RATE): split_by_segment + mixed per-channel rates pads fast channel into a segment-1-rate EDF: 8 s long, slow channels zero-tailed, fast channel time-stretched 2x")
 def test_CHN4_mixed_rate_split_corrupts(tmp_path, monkeypatch):
     _prop_mixed_split_durations(tmp_path, monkeypatch)
 
 
-@pytest.mark.xfail(strict=True, reason="CH-N4: resample_to equal to channel-1 rate is a silent no-op for the 20 Hz channel in split mode")
 def test_CHN4_mixed_rate_split_with_resample_is_noop(tmp_path, monkeypatch):
     _prop_mixed_split_durations(tmp_path, monkeypatch, resample_to=10.0)
 

@@ -272,21 +272,10 @@ def test_edf_pad_decodes_to_mid_scale_not_zero_asymmetric_range(tmp_path):
 
 
 # ---------------------------------------------------------------- EDF header / fields
-@pytest.mark.xfail(strict=True, reason="EDF-N1: write_edf accepts fractional Hz (rounds spr, drops tail, rate mislabelled); _require_integer_sampling_rate never called; CHANGELOG says writer 'writes native fractional rates' (false); reachable via multirate branch")
 def test_edf_fractional_rate_rejected_by_writer(tmp_path):
     x = np.random.default_rng(10).normal(size=(500, 1))
     with pytest.raises(ValueError):
         write_edf(tmp_path / "f.edf", x, 256.4, ["C0"], recording_start=T0, annotations=[])
-
-
-def test_edf_fractional_rate_effective_rate_changes_pinned(tmp_path):
-    x = np.random.default_rng(10).normal(size=(2564, 1))  # 10.0 s at 256.4 Hz
-    p = _write(tmp_path, x, 256.4, annotations=[])
-    doc = oracle.decode(p)
-    assert doc.signals[0].spr == 256
-    # declared 256 Hz (true 256.4): 10 records x 256 = 2560 < 2564 -> last 4 samples silently DROPPED
-    assert doc.n_records_actual == 10 and len(doc.signals[0].physical) == 2560 < len(x)
-    assert np.allclose(doc.signals[0].physical[:2560], x[:2560, 0], atol=0.01)
 
 
 @pytest.mark.xfail(strict=True, reason="EDF-N2: >80-char patient/recording fields truncated mid-way, losing sex/birthdate/name subfields -> invalid EDF+ identification")
@@ -560,15 +549,6 @@ def test_json02_multirate_scalar_rate_observed(monkeypatch, tmp_path):
     assert j["duration_seconds"] == 4.0  # second channel's own duration is 5.0 s: not represented
 
 
-def test_json02_multirate_slow_fractional_channel_cli_reachable(monkeypatch, tmp_path):
-    """EDF-N1 via cli: only first channel's Fs is integer-checked; 2nd channel 2.5 Hz is rounded to 2 spr."""
-    a, b = np.arange(512.0, dtype=np.float32), np.arange(5.0, dtype=np.float32)
-    mr = ([a, b], [256.0, 2.5])
-    _, out = _json_run(monkeypatch, tmp_path, names=("A", "B"), fs=256.0, data=np.zeros((2, 10)), multirate=mr)
-    d = oracle.decode(out / "case.edf")
-    assert d.data_signals()[1].spr == 2  # 2.5 Hz declared as 2 Hz, no error, JSON keeps first rate only
-
-
 @pytest.mark.xfail(strict=True, reason="JSON-02: JSON channel names are pre-serialization (untruncated) and differ from EDF labels")
 def test_json02_names_match_edf_labels(monkeypatch, tmp_path):
     _, out = _json_run(monkeypatch, tmp_path, names=("ABCDEFGHIJKLMNOPQRSTUV",))
@@ -638,19 +618,3 @@ def test_val01_val02_unrecovered():
 def test_val03_pairing_refusal_counts():
     pass
 
-
-def test_docs_claims_vs_behaviour(tmp_path):
-    root = Path(__file__).parents[3]
-    changelog = (root / "CHANGELOG.md").read_text()
-    # CHANGELOG: "the PSG revision deliberately writes native fractional rates" and keeps a known-failing test.
-    assert "deliberately writes native fractional rates" in changelog
-    # Behaviour: no fractional rate is written; header declares round(rate) samples per 1 s record (rate mislabelled,
-    # tail samples dropped; see test_edf_fractional_rate_effective_rate_changes_pinned).
-    p = _write(tmp_path, np.arange(2564.0)[:, None], 256.4, annotations=[])
-    d = oracle.decode(p)
-    assert d.signals[0].spr == 256 and d.header["record_duration"].strip() == "1"
-    # edf_writer docstring claim: 1-second records "stay well under size limits" is false for 64ch@512Hz
-    assert "well under size limits" in Path(edf_writer.__file__).read_text()
-    assert 64 * 512 * 2 > 61440
-    # CHANGELOG "Not verified by this release" statement for 0.4.0 vectorised writer is present (cannot verify here)
-    assert "Not verified by this release" in changelog

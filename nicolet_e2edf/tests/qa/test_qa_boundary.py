@@ -604,9 +604,6 @@ def test_B_ECG_2_nul_padded_label_is_negated_pinned(tmp_path, monkeypatch):
     assert _corr(sigs["EKG"]) < -0.99
 
 
-@xf("B-LIB-1 [EXT #137; parent RATE-1]: the library/TUI entry point skips the CLI's _parse_integer_hz guard: convert_file(resample_to=12.5) "
-    "resamples to 12.5 Hz and write_edf declares 12 samples/s (rounded) -> 50 samples become 48, timebase 4% off. The TUI wizard "
-    "(tui.py:276 float(raw)) takes the same unguarded route")
 def test_B_LIB_1_fractional_resample_target_rejected_by_library_entry(tmp_path, monkeypatch):
     _p, h = build_modern(tmp_path, [dict(labels=["C1"], dur=4.0)])
     try:
@@ -816,9 +813,6 @@ def test_B_SPL_1_split_equals_whole_samplewise_including_boundaries(tmp_path, mo
     assert _wall_clock(out2 / "rec_seg1.edf")[1] == "08.30.00" and _wall_clock(out2 / "rec_seg2.edf")[1] == "08.30.10"
 
 
-@xf("B-SPL-2 [NEW; parent SEG-01/RATE-3 x OPS]: split-by-segment aborts on the first zero-sample segment (write_edf raises "
-    "'Sampling frequency and data must be non-zero' mid-loop): the earlier segment file stays, every LATER valid segment is never written; "
-    "the same header converts completely in whole-file mode")
 def test_B_SPL_2_empty_segment_must_not_abort_remaining_segments(tmp_path, monkeypatch):
     segs = [dict(labels=["A"], rates=[10.0], dur=4.0), dict(labels=["A"], rates=[10.0], counts=[0], dur=0.0),
             dict(labels=["A"], rates=[10.0], dur=4.0)]
