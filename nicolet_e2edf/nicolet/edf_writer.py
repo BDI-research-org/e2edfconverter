@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
@@ -14,6 +15,8 @@ from .types import EventItem
 # EDF+ specification month abbreviations (must be uppercase, exactly 3 chars)
 _MONTH_ABBR = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", 
                "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+
+logger = logging.getLogger(__name__)
 
 _SFREQ_INT_TOL = 1e-6
 _MAX_RECORD_SECONDS = 60
@@ -352,7 +355,8 @@ def write_edf(
         if isinstance(data_uV, np.ndarray) and data_uV.ndim == 2:
             ch_arrays = [data_uV[:, i] for i in range(n_channels)]
         else:
-            ch_arrays = [np.asarray(d, dtype=np.float32).ravel() for d in data_uV]
+            ch_arrays = [np.asarray(d).ravel() for d in data_uV]
+            ch_arrays = [d if d.dtype == np.float64 else d.astype(np.float32) for d in ch_arrays]
 
     if n_channels != len(ch_names):
         raise ValueError("Channel-name list must match waveform column count")
@@ -361,11 +365,6 @@ def write_edf(
     if not all(np.isfinite(f) and f > 0 for f in ch_sfreqs):
         raise ValueError("Sampling frequency must be a positive finite number for all channels")
     record_duration, samples_per_record = _record_layout(ch_sfreqs)
-
-    # Guard against NaN/Inf from upstream scaling to keep EDF ranges finite.
-    for i in range(n_channels):
-        if not np.isfinite(ch_arrays[i]).all():
-            ch_arrays[i] = np.where(np.isfinite(ch_arrays[i]), ch_arrays[i], 0.0)
 
     patient_meta = patient_meta or {}
     start = recording_start or datetime.utcnow()
@@ -451,7 +450,15 @@ def write_edf(
     
     # Encode against the exact bounds the EDF reader will parse.
     limits = []
-    for data in ch_arrays:
+    for i, data in enumerate(ch_arrays):
+        finite = np.isfinite(data)
+        if not finite.all():
+            # EDF has no missing-sample code. Keep absent samples out of the bounds and
+            # store the representable value closest to zero.
+            logger.warning("Channel %d has %d non-finite samples", i + 1, int(data.size - finite.sum()))
+            valid = data[finite]
+            fill = np.clip(0.0, valid.min(), valid.max()) if valid.size else 0.0
+            data = ch_arrays[i] = np.where(finite, data, data.dtype.type(fill))
         lo, hi = (float(np.min(data)), float(np.max(data))) if data.size else (0.0, 1.0)
         if lo == hi:
             hi = max(lo + 1.0, float(np.nextafter(lo, np.inf)))
@@ -517,6 +524,12 @@ def write_edf(
     # Pre-compute scaling factors for digital conversion
     digital_range = (digital_max - digital_min).astype(np.float64)
     scales = digital_range / physical_diff.astype(np.float64)
+    # A partial last record is filled with the code closest to 0 uV, not with digital 0,
+    # which decodes to the middle of the channel's range.
+    pad_codes = np.clip(
+        np.rint(-physical_min[:n_channels] * scales[:n_channels] + digital_min[:n_channels]),
+        -32768, 32767,
+    ).astype("<i2")
     
     # Pre-distribute annotations to records if needed
     events_per_record = None
@@ -561,7 +574,7 @@ def write_edf(
                 actual_samples = max(0, end_sample - start_sample)
 
                 # Stack from ch_arrays, never from data_uV: ch_arrays is the
-                # sanitised view (non-finite samples already replaced with 0.0)
+                # sanitised view (non-finite samples already replaced)
                 # and is what the physical bounds were derived from.
                 record_data = np.stack(
                     [ch_arrays[i][start_sample:end_sample] for i in range(n_channels)],
@@ -573,8 +586,8 @@ def write_edf(
                 )
                 signals = np.clip(np.rint(scaled), -32768, 32767).astype("<i2")
                 if actual_samples < uniform_samples_per_record:
-                    channel_major = np.zeros(
-                        (n_channels, uniform_samples_per_record), dtype="<i2"
+                    channel_major = np.repeat(
+                        pad_codes[:, None], uniform_samples_per_record, axis=1
                     )
                     if actual_samples:
                         channel_major[:, :actual_samples] = signals.T
@@ -596,9 +609,9 @@ def write_edf(
                     )
                     signal = np.clip(np.rint(scaled), -32768, 32767).astype("<i2")
 
-                    # Pad with zeros if this is a partial record (last record)
+                    # Fill a partial record as above
                     if actual_samples < spr:
-                        padded = np.zeros(spr, dtype="<i2")
+                        padded = np.full(spr, pad_codes[ch_idx], dtype="<i2")
                         padded[:actual_samples] = signal
                         signal = padded
 

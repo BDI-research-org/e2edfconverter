@@ -210,14 +210,14 @@ def test_B_AMP_2_single_sample_channel_and_zero_length_pinned(tmp_path):
     edf_writer.write_edf(out, np.array([[7.5]]), 4.0, ["C1"])
     sig = decode(out).data_signals()[0]
     assert len(sig.physical) == 4 and sig.physical[0] == pytest.approx(7.5, abs=1e-3)
-    assert sig.physical[1:] == pytest.approx([8.0] * 3, abs=1e-2)  # digital-0 midpoint of 7.5..8.5
+    assert sig.physical[1:] == pytest.approx([7.5] * 3, abs=1e-2)  # closest bound to 0 in 7.5..8.5
     with pytest.raises(ValueError):
         edf_writer.write_edf(tmp_path / "zero.edf", np.zeros((0, 1)), 4.0, ["C1"])
 
 
 @pytest.mark.parametrize("offset", [
     -2e7,
-    pytest.param(2e8, marks=xf("CAL-01: float32 source calibration loses precision at large offsets")),
+    2e8,
 ])
 def test_B_AMP_3_large_offset_bound_not_truncated_end_to_end(tmp_path, monkeypatch, offset):
     raw = np.array([0, 50, 100, 150], "<i2")
@@ -256,8 +256,6 @@ def test_B_CAL_1_nonfinite_gain_is_reachable_through_the_sanity_gate(scale):
     assert hdr._ts_entries_sane([mk(scale), mk(1.0)]) is True
 
 
-@xf("B-CAL-1b [EXT #136; parent CAL-01]: a NaN/inf channel gain is not rejected (data.py:450 only tests isclose(0)); "
-    "the channel becomes NaN/inf, the writer zeroes it, and the EDF carries a flat all-zero channel with no error")
 @pytest.mark.parametrize("scale", [float("nan"), float("inf")])
 def test_B_CAL_1b_nonfinite_gain_must_not_become_flat_zero_channel(tmp_path, monkeypatch, scale):
     h = _nonfinite_scale_header(tmp_path, scale)
@@ -281,9 +279,6 @@ def test_B_CAL_2_negative_gain_sign_preserved_pinned(tmp_path, monkeypatch, coal
     np.testing.assert_allclose(sig.physical, -2.0 * raw, atol=0.5 * lsb_of(sig) + 1e-9)
 
 
-@xf("B-CAL-3 [EXT #136; parent CAL-01]: data.py:458 stores raw*gain+offset in a float32 array, so at offset 1e7 "
-    "(float32 spacing 1.0) distinct raw codes collapse INSIDE the reader, upstream of any writer/AMP fix. Asserted at the "
-    "reader boundary because the 8-char header bound (AMP-2) and sub-unit span (AMP-1) would otherwise confound an EDF-level check")
 @pytest.mark.parametrize("coalesce", COALESCE)
 def test_B_CAL_3_float32_reader_collapses_distinct_codes(tmp_path, coalesce):
     raw = np.arange(10, dtype="<i2")
@@ -336,9 +331,6 @@ def test_B_RAW_2_zero_length_middle_segment_keeps_later_samples_aligned(tmp_path
         np.testing.assert_array_equal(part, got[:, sl])
 
 
-@xf("B-RAW-3 [EXT #135 x #142; parent RAW-02/IO x AMP-2]: the zero-fill of a truncated stream is a physical 0.0 that is "
-    "INCLUDED in the EDF physical bounds: data around 1000-1100 uV acquires bounds 0..1100, coarsening the real samples' "
-    "resolution ~11x AND hiding the fill inside the range")
 def test_B_RAW_3_zero_fill_must_not_widen_physical_range(tmp_path, monkeypatch):
     raw = np.arange(1000, 1100, dtype="<i2")
     h = ModernBuilder(tmp_path).build([raw], fs=10.0, truncate_bytes=100)  # last 50 samples missing

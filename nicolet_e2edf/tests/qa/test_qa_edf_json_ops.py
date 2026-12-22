@@ -232,7 +232,6 @@ def test_edf_outlier_degrades_resolution_pinned(tmp_path):
     assert len(np.unique(doc.signals[0].digital[x[:, 0] < 100])) < 60  # 10 uV noise collapses to few codes
 
 
-@pytest.mark.xfail(strict=True, reason="EDF-03: non-finite samples silently replaced by 0.0 with no warning/log/flag")
 def test_edf_nonfinite_is_not_silent(tmp_path, caplog):
     x = np.random.default_rng(9).uniform(100, 200, (256, 1))
     x[10, 0] = np.nan
@@ -245,30 +244,6 @@ def test_edf_nonfinite_is_not_silent(tmp_path, caplog):
         except ValueError:
             raised = True
     assert raised or w or caplog.records
-
-
-def test_edf_nonfinite_becomes_zero_and_stretches_range_pinned(tmp_path):
-    x = np.random.default_rng(9).uniform(100, 200, (256, 1))
-    x[10, 0] = np.nan
-    s = oracle.decode(_write(tmp_path, x, 256.0, annotations=[])).signals[0]
-    assert s.physical[10] == pytest.approx(0.0, abs=0.01)
-    assert s.physmin == 0.0  # fabricated 0 uV now defines the range minimum
-
-
-def test_edf_pad_decodes_to_mid_scale_not_zero_asymmetric_range(tmp_path):
-    """Partial last record is zero-padded in DIGITAL domain: for 10..110 uV data pad == ~60 uV."""
-    mne = pytest.importorskip("mne")
-    n = 256 * 4 + 100
-    x = np.linspace(10, 110, n)[:, None]
-    p = _write(tmp_path, x, 256.0, annotations=[])
-    doc = oracle.decode(p)
-    s = doc.signals[0]
-    assert len(s.physical) == 256 * 5 and doc.n_records_actual == 5
-    pad = s.physical[n:]
-    assert len(pad) == 156
-    assert np.allclose(pad, 60.0, atol=0.01)  # fabricated 60 uV, not 0 and not NaN
-    raw = mne.io.read_raw_edf(p, preload=False, verbose="ERROR")
-    assert raw.n_times == 256 * 5  # readers see 56 phantom samples; EDF holds no valid-extent field
 
 
 # ---------------------------------------------------------------- EDF header / fields

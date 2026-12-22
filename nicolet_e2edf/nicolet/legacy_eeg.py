@@ -277,7 +277,9 @@ def read_legacy_header(path: str | Path) -> NervusHeader:
     labels = [ch.get("name") or f"Ch{idx+1}" for idx, ch in enumerate(chan_info)]
     refs = [ch.get("reference") or "" for ch in chan_info]
     conv = np.array([ch.get("conv", 1.0) for ch in chan_info], dtype=float)
-    conv[np.isclose(conv, 0.0)] = 1.0
+    if not np.isfinite(conv).all():
+        raise ValueError("Legacy file has a non-finite calibration factor")
+    conv[conv == 0.0] = 1.0
     sampling = np.full(nr_traces, sampling_rate, dtype=float)
     sample_counts = np.full(nr_traces, int(nr_values), dtype=int)
     eeg_offset = np.zeros(nr_traces, dtype=float)
@@ -375,6 +377,8 @@ def read_legacy_data(
         channel_selection = sorted(set(int(ch) for ch in channels))
         if any(ch < 1 for ch in channel_selection):
             raise ValueError("Channel indices must be 1-based and positive")
+        if channel_selection and channel_selection[-1] > nr_traces:
+            raise ValueError(f"Channel {channel_selection[-1]} exceeds the {nr_traces} stored traces")
 
     beg = 1 if begsample is None else int(begsample)
     end = nr_values if endsample is None else int(endsample)
@@ -392,17 +396,15 @@ def read_legacy_data(
         raw = np.fromfile(handle, dtype="<i2", count=requested * nr_traces)
 
     usable = min(requested, raw.size // nr_traces)
-    if usable <= 0:
-        return np.empty((len(channel_selection), 0), dtype=np.float32)
-
     raw = raw[: usable * nr_traces].reshape(usable, nr_traces)
     channel_indices = [ch - 1 for ch in channel_selection if ch - 1 < nr_traces]
-    data = np.zeros((requested, len(channel_indices)), dtype=np.float32)
+    # Frames beyond the end of a truncated file stay NaN, never 0 uV.
+    data = np.full((requested, len(channel_indices)), np.nan, dtype=np.float32)
     if channel_indices:
         selected = raw[:, channel_indices].astype(np.float32, copy=False)
         for idx, ch in enumerate(channel_indices):
             factor = float(conv[ch]) if ch < len(conv) else 1.0
-            if np.isclose(factor, 0.0):
+            if factor == 0.0:
                 factor = 1.0
             data[:usable, idx] = selected[:, idx] * factor
     return data.T

@@ -51,6 +51,33 @@ def _lookup_static_index(header: NervusHeader, channel_zero_based: int) -> int:
     raise KeyError(f"Static packet for channel {channel_zero_based + 1} not found")
 
 
+def _channel_calibration(segment, channel_zero_based: int) -> tuple[float, float]:
+    """Return (scale, offset). A stored zero means uncalibrated counts; any other scale is applied."""
+    scale = float(segment.scale[channel_zero_based]) if segment.scale is not None else 1.0
+    if not np.isfinite(scale):
+        raise ValueError(f"Channel {channel_zero_based + 1} has a non-finite calibration scale")
+    if scale == 0.0:
+        scale = 1.0
+    offset = 0.0
+    if segment.eegOffset is not None and channel_zero_based < len(segment.eegOffset):
+        offset = float(segment.eegOffset[channel_zero_based])
+        if not np.isfinite(offset) or abs(offset) > 1e9:
+            offset = 0.0
+    return scale, offset
+
+
+def _sample_dtype(header: NervusHeader, channels: Sequence[int]) -> type:
+    """float32 unless its spacing at some channel's largest value reaches 1/8 of an ADC step."""
+    for segment in header.Segments:
+        for channel in channels:
+            if channel < len(segment.sampleCount):
+                scale, offset = _channel_calibration(segment, channel)
+                largest = np.float32(abs(offset) + 32768.0 * abs(scale))
+                if np.spacing(largest) > abs(scale) / 8:
+                    return np.float64
+    return np.float32
+
+
 def _collect_sections(header: NervusHeader, section_idx: int):
     sections = [entry for entry in header.MainIndex if entry.sectionIdx == section_idx]
     lengths = [entry.sectionL // 2 for entry in sections]
@@ -273,11 +300,11 @@ def _read_coalesced_requests(
         start = request.output_start
         end = start + request.sample_count
         if request.output_channel in halted_channels:
-            data[request.output_channel, start:end] = 0.0
+            data[request.output_channel, start:end] = np.nan
             continue
         available = min(request.sample_count, prefix_bytes[request_idx] // 2)
         if available < request.sample_count:
-            data[request.output_channel, start + available : end] = 0.0
+            data[request.output_channel, start + available : end] = np.nan
             halted_channels.add(request.output_channel)
 
 
@@ -317,14 +344,7 @@ def _read_nervus_data_coalesced(
             relative_start = overlap_start - beg_zero
             samples_to_copy = overlap_end - overlap_start
             window_start = int(offsets[seg_idx]) + (overlap_start - segment_start)
-            scale = float(segment.scale[channel_zb]) if segment.scale is not None else 1.0
-            if np.isclose(scale, 0.0):
-                scale = 1.0
-            offset = 0.0
-            if segment.eegOffset is not None and channel_zb < len(segment.eegOffset):
-                offset = float(segment.eegOffset[channel_zb])
-                if not np.isfinite(offset) or abs(offset) > 1e9:
-                    offset = 0.0
+            scale, offset = _channel_calibration(segment, channel_zb)
             _append_window_requests(
                 requests,
                 entries=entries,
@@ -365,6 +385,7 @@ def read_nervus_data(
 
     Modern reads opt in with ``coalesce_reads=True`` or
     ``NICOLET_E2EDF_COALESCE_READS=1``. The default reader is unchanged.
+    Declared samples that the file does not hold are returned as NaN.
     """
 
     if header.format == "nervus-eeg":
@@ -394,7 +415,12 @@ def read_nervus_data(
     beg_zero = beg - 1
     end_exclusive = min(end, total_samples)
     samples_requested = end_exclusive - beg_zero
-    data = np.zeros((len(zero_based_channels), samples_requested), dtype=np.float32)
+    # Samples the header declares but the file does not hold stay NaN, never 0 uV.
+    data = np.full(
+        (len(zero_based_channels), samples_requested),
+        np.nan,
+        dtype=_sample_dtype(header, zero_based_channels),
+    )
     if _coalescing_enabled(coalesce_reads):
         return _read_nervus_data_coalesced(
             path,
@@ -446,14 +472,7 @@ def read_nervus_data(
                 )
                 if raw.size == 0:
                     break
-                scale = float(segment.scale[channel_zb]) if segment.scale is not None else 1.0
-                if np.isclose(scale, 0.0):
-                    scale = 1.0
-                offset = 0.0
-                if segment.eegOffset is not None and channel_zb < len(segment.eegOffset):
-                    offset = float(segment.eegOffset[channel_zb])
-                    if not np.isfinite(offset) or abs(offset) > 1e9:
-                        offset = 0.0
+                scale, offset = _channel_calibration(segment, channel_zb)
                 count = min(raw.size, samples_to_copy)
                 data[ch_idx, relative_start : relative_start + count] = raw[:count] * scale + offset
                 if raw.size < samples_to_copy:

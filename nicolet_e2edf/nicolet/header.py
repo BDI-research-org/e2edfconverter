@@ -1494,7 +1494,7 @@ def _read_segments(
         sampling = np.array([entry.samplingRate for entry in ts_info], dtype=float)
         scale = np.array([entry.resolution for entry in ts_info], dtype=float)
         eeg_offset = np.array([entry.eeg_offset for entry in ts_info], dtype=float)
-        if np.allclose(scale, 0.0):
+        if np.all(scale == 0.0):
             scale = np.ones_like(scale)
         sample_counts = np.rint(sampling * duration).astype(int)
         segments.append(

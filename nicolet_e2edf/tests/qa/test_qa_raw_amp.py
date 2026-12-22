@@ -346,7 +346,7 @@ def test_raw01_static_lookup_takes_first_match_silently(tmp_path):
     h.StaticPackets = [StaticPacket("0", 9, "dup"), StaticPacket(" 0 ", 1, "real")]
     assert _lookup_static_index(h, 0) == 9
     got = read_nervus_data(h.filename, h)
-    assert got.shape == (1, 4) and not got.any()  # section 9 is absent -> zeros, silent (see IO tests)
+    assert got.shape == (1, 4) and np.isnan(got).all()  # section 9 is absent -> missing, not zero
 
 
 def test_raw01_static_lookup_missing_is_loud(tmp_path):
@@ -386,7 +386,6 @@ def test_raw01_unsorted_channel_request_is_returned_sorted(tmp_path):
 IO = pytest.mark.xfail(strict=True, reason="IO/RAW-02: truncated or missing waveform stream is silently returned as zeros (no raise, no missingness record)")
 
 
-@IO
 @pytest.mark.parametrize("coalesce", COALESCE)
 def test_io_truncated_stream_must_not_silently_zero(tmp_path, coalesce):
     r = np.arange(100, 108, dtype="<i2")
@@ -400,16 +399,6 @@ def test_io_truncated_stream_must_not_silently_zero(tmp_path, coalesce):
 
 
 @pytest.mark.parametrize("coalesce", COALESCE)
-def test_io_truncated_stream_pinned_observation(tmp_path, coalesce):
-    r = np.arange(100, 108, dtype="<i2")
-    h = ModernBuilder(tmp_path).build([r], offsets=[50.0], fs=8.0, truncate_bytes=6 + 6)
-    got = read_nervus_data(h.filename, h, coalesce_reads=coalesce)[0]
-    np.testing.assert_array_equal(got[:5], (r[:5] + 50.0).astype(np.float32))
-    assert got[5:].tolist() == [0.0, 0.0, 0.0]  # physical 0.0, NOT the offset (50.0): not even the 'zero ADC' value
-
-
-@IO
-@pytest.mark.parametrize("coalesce", COALESCE)
 def test_io_missing_sections_must_not_silently_zero(tmp_path, coalesce):
     h = ModernBuilder(tmp_path).build([np.arange(1, 9, dtype="<i2")], fs=8.0)
     h.MainIndex = []  # channel section absent from the index
@@ -420,7 +409,6 @@ def test_io_missing_sections_must_not_silently_zero(tmp_path, coalesce):
     assert got.any()
 
 
-@IO
 @pytest.mark.parametrize("coalesce", COALESCE)
 def test_io_declared_samples_exceed_stored_must_not_silently_zero(tmp_path, coalesce):
     r = np.arange(1, 5, dtype="<i2")
@@ -432,22 +420,18 @@ def test_io_declared_samples_exceed_stored_must_not_silently_zero(tmp_path, coal
     assert not np.any(got[4:] == 0.0)
 
 
-def test_io_truncated_stream_reaches_edf_as_midpoint_tail(tmp_path, monkeypatch):
-    """End-to-end consequence: zero-filled tail is written to the EDF without any flag.
-    Signal positive 1000..1007 -> tail decodes ~0.0 inside the range [0,1007] (pmin dragged to 0)."""
+def test_io_truncated_stream_does_not_widen_edf_range(tmp_path, monkeypatch):
+    """1000..1004 stored, three samples missing: bounds follow the stored samples only."""
     r = np.arange(1000, 1008, dtype="<i2")
     h = ModernBuilder(tmp_path).build([r], fs=8.0, truncate_bytes=6 + 6)
-    out = convert_with(monkeypatch, tmp_path, h)
-    doc = decode(out)
-    sig = doc.data_signals()[0]
-    assert sig.physmin == 0.0  # the zeros stretched the physical range
-    assert np.allclose(sig.physical[5:8], 0.0, atol=lsb_of(sig))
-    assert not any("trunc" in p.lower() for p in doc.problems)
+    sig = decode(convert_with(monkeypatch, tmp_path, h)).data_signals()[0]
+    assert (sig.physmin, sig.physmax) == (1000.0, 1004.0)
+    assert np.allclose(sig.physical[:5], r[:5], atol=lsb_of(sig)) and sig.digital[5:8].tolist() == [-32768] * 3
 
 
-def test_io_short_read_break_leaves_later_segments_zero(tmp_path):
+def test_io_short_read_marks_later_segments_missing(tmp_path):
     """data.py:440 `if raw.size == 0: break` exits the per-channel segment loop; later
-    segments stay zero even if their bytes exist (pinned; benign only for trailing truncation)."""
+    segments are marked missing (NaN) because their stream position is no longer known."""
     r = np.arange(1, 9, dtype="<i2")
     h = ModernBuilder(tmp_path).build([r], fs=4.0)
     seg0 = h.Segments[0]
@@ -459,7 +443,7 @@ def test_io_short_read_break_leaves_later_segments_zero(tmp_path):
     good = h.MainIndex[0]
     h.MainIndex = [MainIndexEntry(good.sectionIdx, 10_000, 8, 8), MainIndexEntry(good.sectionIdx, good.offset + 8, 8, 8)]
     got = read_nervus_data(h.filename, h)[0]
-    assert got.tolist() == [0.0] * 8  # pinned: the break leaves segment 1 zero although its 8 bytes are intact
+    assert np.isnan(got).all()
 
 
 def test_io_segment_fallback_pad_uses_physical_zero(tmp_path):
@@ -482,7 +466,6 @@ def test_cal01_scale_zero_replaced_by_one_pinned(tmp_path, coalesce):
     assert got.tolist() == [1.0, 2.0, 3.0]  # raw ADC counts silently returned as 'uV'
 
 
-@pytest.mark.xfail(strict=True, reason="CAL-01: valid small gain (<=1e-8, e.g. unit V) is treated as zero and replaced by 1 -> x1e9 amplitude")
 @pytest.mark.parametrize("coalesce", COALESCE)
 def test_cal01_valid_small_scale_must_be_applied(tmp_path, coalesce):
     h = ModernBuilder(tmp_path).build([np.array([1000, 2000, -3000], "<i2")], scales=[5e-9], fs=3.0)
@@ -506,15 +489,14 @@ def test_cal01_segment_level_all_zero_scales_become_ones():
         return [TSEntry("A", "A", "R", 0.0, 0.0, 10.0, res, "", False, 0.0),
                 TSEntry("B", "B", "R", 0.0, 0.0, 10.0, res, "", False, 0.0)]
 
-    for res, expect in [(0.0, [1.0, 1.0]), (1e-9, [1.0, 1.0]), (1e-9, None)]:
+    for res, expect in [(0.0, [1.0, 1.0]), (1e-9, [1e-9, 1e-9])]:
         segs = hdr_mod._read_segments(io.BytesIO(body), [seg_static], main, [{"entries": ts(res), "date": None}])
         assert len(segs) == 1
         if expect is not None:
             assert segs[0].scale.tolist() == expect
-    # a legit all-1e-9 gain is therefore 1.0e9x too large; mixed vector keeps per-channel value
     mixed = [TSEntry("A", "A", "R", 0.0, 0.0, 10.0, 1e-9, "", False, 0.0), TSEntry("B", "B", "R", 0.0, 0.0, 10.0, 0.07, "", False, 0.0)]
     segs = hdr_mod._read_segments(io.BytesIO(body), [seg_static], main, [{"entries": mixed, "date": None}])
-    assert segs[0].scale.tolist() == [1e-9, 0.07]  # kept here, but data.py replaces 1e-9 by 1 per channel (tests above)
+    assert segs[0].scale.tolist() == [1e-9, 0.07]
 
 
 @pytest.mark.parametrize("coalesce", COALESCE)
@@ -541,7 +523,6 @@ def test_cal01_float32_precision_ordinary_offsets_ok(tmp_path, coalesce):
     np.testing.assert_allclose(got, r * 0.0715, rtol=6e-8, atol=0)  # float32 relative precision
 
 
-@pytest.mark.xfail(strict=True, reason="CAL-01: float32 output loses precision at large eeg_offset (offset 1e7: spacing 1.0 > many LSBs)")
 @pytest.mark.parametrize("coalesce", COALESCE)
 def test_cal01_float32_extreme_offset_within_half_lsb(tmp_path, coalesce):
     r = np.arange(0, 20, dtype="<i2")
@@ -560,8 +541,7 @@ def test_cal01_float32_error_measured(tmp_path):
         errs[off] = np.max(np.abs(got - (r * 0.0715 + off)))
     assert errs[0.0] < 1e-6
     assert errs[1e3] < 0.0715 / 2  # 6e-5 : fine
-    assert errs[1e6] > 0.0715 / 2 * 0.1  # spacing 0.0625
-    assert errs[1e7] > 0.0715 / 2  # > half an LSB (spacing 1.0)
+    assert errs[1e6] < 1e-6 and errs[1e7] < 1e-6  # float64 where float32 spacing nears an ADC step
 
 
 def test_cal01_float32_mutation_sanity_float64_reference(tmp_path):
@@ -639,7 +619,7 @@ def test_ecg_n1_label_recovered_to_ekg_after_polarity_decision(tmp_path, monkeyp
 # PAD (data-path + writer half): edf_writer.py:545-575, 324-327
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("path", ["uniform_partial_record", "native_ragged"])
-def test_pad_tail_is_digital_zero_which_decodes_to_range_midpoint(tmp_path, path):
+def test_pad_tail_is_the_code_closest_to_physical_zero(tmp_path, path):
     if path == "uniform_partial_record":
         x = np.linspace(100, 300, 6)  # fs 4 -> 2 records, 2 pad samples
         out = tmp_path / "p.edf"
@@ -653,10 +633,8 @@ def test_pad_tail_is_digital_zero_which_decodes_to_range_midpoint(tmp_path, path
         sig = doc.data_signals()[1]
         pad = sig.physical[5:8]
         dig = sig.digital[5:8]
-    assert dig.tolist() == [0] * len(dig)
-    mid = (sig.physmin + sig.physmax) / 2
-    assert np.allclose(pad, mid, atol=lsb_of(sig))  # looks like a plausible ~200 uV signal, not 0 and not missing
-    assert not np.allclose(pad, 0.0, atol=1.0)
+    # Range 100..300 excludes 0, so the lower bound is the closest code. The true length is in the sidecar.
+    assert dig.tolist() == [-32768] * len(dig) and np.allclose(pad, 100.0)
 
 
 def test_pad_ragged_tail_is_not_flagged_or_excluded(tmp_path):
@@ -666,23 +644,12 @@ def test_pad_ragged_tail_is_not_flagged_or_excluded(tmp_path):
     assert doc.problems == []
 
 
-@pytest.mark.xfail(strict=True, reason="PAD-N1/AMP-2: non-finite samples are zeroed BEFORE bounds are computed, stretching the physical range to include 0 and wasting resolution")
 def test_pad_nan_must_not_stretch_physical_range(tmp_path):
     x = np.array([100.0, 150.0, np.nan, 200.0, np.inf, 120.0])
     out = tmp_path / "nan.edf"
     write_edf(out, x.reshape(-1, 1), 6.0, ["C1"])
     sig = decode(out).data_signals()[0]
     assert sig.physmin >= 100.0
-
-
-def test_pad_nan_pinned_zeroed_silently(tmp_path):
-    x = np.array([100.0, 150.0, np.nan, 200.0, -np.inf, 120.0])
-    out = tmp_path / "nan2.edf"
-    write_edf(out, x.reshape(-1, 1), 6.0, ["C1"])
-    sig = decode(out).data_signals()[0]
-    assert sig.physical[2] == pytest.approx(0.0, abs=lsb_of(sig))
-    assert sig.physical[4] == pytest.approx(0.0, abs=lsb_of(sig))
-    assert sig.physmin == 0.0  # range now includes 0
 
 
 # ---------------------------------------------------------------------------
@@ -769,7 +736,6 @@ def test_legacy_waveform_location_assumption_unverified():
                 "then compare decoded sample 0..N with the vendor export")
 
 
-@pytest.mark.xfail(strict=True, reason="RAW-02 legacy: file shorter than the declared location length is returned as zero-filled samples, silently")
 @pytest.mark.parametrize("mod", LEG_MODS, ids=["legacy", "legacy_eeg"])
 def test_legacy_truncated_file_must_not_silently_zero(tmp_path, mod):
     raw = (np.arange(24, dtype="<i2").reshape(8, 3) + 1)
@@ -783,37 +749,22 @@ def test_legacy_truncated_file_must_not_silently_zero(tmp_path, mod):
 
 
 @pytest.mark.parametrize("mod", LEG_MODS, ids=["legacy", "legacy_eeg"])
-def test_legacy_truncated_pinned_observation(tmp_path, mod):
-    raw = (np.arange(24, dtype="<i2").reshape(8, 3) + 1)
-    p = LegacyBuilder(tmp_path).build(raw, [1.0] * 3, truncate_bytes=18)
-    h = mod.read_legacy_header(p)
-    got = read_nervus_data(p, h)
-    assert got.shape == (3, 8) and np.all(got[:, 5:] == 0.0) and np.all(got[:, :5] != 0.0)
-
-
-@pytest.mark.parametrize("mod", LEG_MODS, ids=["legacy", "legacy_eeg"])
-def test_legacy_conv_zero_and_tiny_replaced_by_one_pinned(tmp_path, mod):
+def test_legacy_conv_only_exact_zero_means_uncalibrated(tmp_path, mod):
     raw = np.array([[10, 10, 10]], "<i2")
     p = LegacyBuilder(tmp_path).build(raw, [0.0, 1e-9, 0.5])
     h = mod.read_legacy_header(p)
-    assert h.LegacyInfo["conv"] == [1.0, 1.0, 0.5]
-    assert read_nervus_data(p, h)[:, 0].tolist() == [10.0, 10.0, 5.0]
+    assert h.LegacyInfo["conv"] == pytest.approx([1.0, 1e-9, 0.5])
+    assert read_nervus_data(p, h)[:, 0].tolist() == pytest.approx([10.0, 1e-8, 5.0])
 
 
 @pytest.mark.parametrize("mod", LEG_MODS, ids=["legacy", "legacy_eeg"])
-def test_legacy_nan_conv_propagates_nan_then_writer_zeroes(tmp_path, mod):
+def test_legacy_nan_conv_is_refused(tmp_path, mod):
     raw = np.array([[10, 10], [20, 20]], "<i2")
     p = LegacyBuilder(tmp_path).build(raw, [float("nan"), 1.0])
-    h = mod.read_legacy_header(p)
-    got = read_nervus_data(p, h)
-    assert np.isnan(got[0]).all() and not np.isnan(got[1]).any()
-    out = tmp_path / "nan.edf"
-    write_edf(out, got.T.astype(np.float32), 4.0, ["A", "B"])
-    sig = decode(out).data_signals()[0]
-    assert np.allclose(sig.physical[:2], 0.0, atol=lsb_of(sig))  # NaN channel written as flat 0 uV, no error
+    with pytest.raises(ValueError, match="non-finite calibration"):
+        mod.read_legacy_header(p)
 
 
-@pytest.mark.xfail(strict=True, reason="RAW-02 legacy: channel indices >= nr_traces are silently dropped -> fewer rows than requested channels")
 @pytest.mark.parametrize("mod", LEG_MODS, ids=["legacy", "legacy_eeg"])
 def test_legacy_out_of_range_channel_must_raise(tmp_path, mod):
     raw = np.arange(6, dtype="<i2").reshape(2, 3)

@@ -666,16 +666,6 @@ def test_pad_tail_is_physical_zero_or_flagged(tmp_path):
     assert len(pad) == 64 and np.allclose(pad, 0.0, atol=0.05)  # observed: ~200.0
 
 
-def test_pad_tail_observed_equals_physical_midpoint(tmp_path):
-    n = 128 * 10 + 64
-    x = (200.0 + 100.0 * np.sin(2 * np.pi * 5 * np.arange(n) / 128.0)).astype(np.float32)[:, None]
-    ew.write_edf(tmp_path / "p.edf", x, 128.0, ["C3"])
-    s = decode(tmp_path / "p.edf").data_signals()[0]
-    assert len(s.digital) == 128 * 11
-    assert np.allclose(s.physical[n:], _digital_zero_physical(s), atol=1e-9)
-    assert abs(_digital_zero_physical(s) - 200.0) < 0.1
-
-
 def test_pad_mutation_pad_rewritten_to_physical_zero_passes(tmp_path):
     """Mutation sanity: rewriting the pad words to the digital code of physical 0 satisfies the
     xfail's assertion on the same file."""
@@ -698,17 +688,16 @@ def test_pad_mutation_pad_rewritten_to_physical_zero_passes(tmp_path):
 
 def test_pad_ragged_channel_gets_long_synthetic_tail(tmp_path):
     """Pins/quantifies: a channel shorter than the longest one is padded to the full record count
-    with the physical midpoint: here 5 s of fake mid-scale on a 10 s channel (no marker)."""
+    with the code closest to 0 uV; the sidecar carries the channel's true sample count."""
     a = (200.0 + 100.0 * np.sin(2 * np.pi * 5 * np.arange(128 * 10) / 128.0)).astype(np.float32)
     b = (200.0 + 100.0 * np.sin(2 * np.pi * 5 * np.arange(128 * 5) / 128.0)).astype(np.float32)
     ew.write_edf(tmp_path / "r.edf", [a, b], [128.0, 128.0], ["A", "B"])
     doc = decode(tmp_path / "r.edf")
     sb = sig_by_label(doc, "B")
     assert len(sb.digital) == 128 * 10
-    assert np.allclose(sb.physical[128 * 5 :], _digital_zero_physical(sb), atol=1e-9)
+    assert np.allclose(sb.physical[128 * 5 :], sb.physmin, atol=1e-9)
 
 
-@pytest.mark.xfail(strict=True, reason="PAD: non-finite samples are silently replaced by 0.0 (and 0.0 can widen the physical range) with no warning or error (edf_writer.py:328-331)")
 def test_pad_nonfinite_is_reported(tmp_path, caplog):
     x = (200.0 + np.arange(1280, dtype=np.float32) * 0.05)[:, None].astype(np.float32)
     x[5, 0] = np.nan
@@ -718,14 +707,6 @@ def test_pad_nonfinite_is_reported(tmp_path, caplog):
         except ValueError:
             return
     assert caplog.records
-
-
-def test_pad_nonfinite_observed_zero_and_range_widened(tmp_path):
-    x = (200.0 + np.arange(1280, dtype=np.float32) * 0.05)[:, None].astype(np.float32)
-    x[5, 0] = np.nan
-    ew.write_edf(tmp_path / "n.edf", x, 128.0, ["C3"])
-    s = decode(tmp_path / "n.edf").data_signals()[0]
-    assert abs(s.physical[5]) < 0.01 and s.physmin == 0.0  # data range 200..264 widened to 0..264
 
 
 def test_padn1_sub_microvolt_range_channel_amplitude(tmp_path):
