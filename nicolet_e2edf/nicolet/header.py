@@ -424,42 +424,88 @@ def _reassemble_packet(
     return bytes(collected)
 
 
+def _section_info_changes(handle, static_packets, main_index, section_id, file_size):
+    """Select a uniquely supported entry layout for the fixed-QI index route."""
+    parts = _main_index_by_section(main_index, section_id)
+    length = sum(p.sectionL for p in parts)
+    if not parts or any(not 0 <= p.offset <= p.offset + p.sectionL <= file_size for p in parts):
+        raise ValueError("InfoChangeStream section missing or outside source")
+    if length == 0:
+        return [], None
+    if length > 1024**2:
+        raise ValueError("InfoChangeStream exceeds the validated read limit")
+    raw = _reassemble_packet(handle, parts, 0, length)
+    by_section = {}
+    for part in main_index:
+        by_section.setdefault(part.sectionIdx, []).append(part)
+    limits = {}
+    for static in static_packets:
+        target = by_section.get(static.index, [])
+        tag = static.tag.strip().upper()
+        if tag in limits:
+            limits[tag] = 0
+        elif target and all(0 <= p.offset <= p.offset + p.sectionL <= file_size for p in target):
+            limits[tag] = sum(p.sectionL for p in target)
+        else:
+            limits[tag] = 0
+    valid = []
+    for layout in (_INFO_CHANGE_ENTRY, struct.Struct("<16sdddQQ")):
+        if len(raw) != length or length % layout.size:
+            continue
+        entries = list(layout.iter_unpack(raw))
+        if all(
+            all(np.isfinite(dates)) and size > 0
+            and start + size <= limits.get(_mixed_endian_guid(guid)[1], 0)
+            for guid, *dates, start, size in entries
+        ):
+            valid.append((entries, layout.size))
+    if len(valid) != 1:
+        raise ValueError("InfoChangeStream has no unique supported entry layout")
+    entries, stride = valid[0]
+    return entries, (parts[0].offset, stride) if len(parts) == 1 else None
+
+
 def _read_dynamic_packets(
     handle: BinaryIO,
     static_packets: list[StaticPacket],
     main_index: list[MainIndexEntry],
+    *,
+    fixed_qi_file_size: int | None = None,
 ) -> list[dict[str, object]]:
     packet = _lookup_static(static_packets, idstr="InfoChangeStream")
     if packet is None:
         return []
-    index_entry = _main_index_by_position(main_index, packet.index)
-    if index_entry is None:
-        return []
+    if fixed_qi_file_size is not None:
+        entries, position = _section_info_changes(
+            handle, static_packets, main_index, packet.index, fixed_qi_file_size
+        )
+    else:
+        index_entry = _main_index_by_position(main_index, packet.index)
+        if index_entry is None:
+            return []
+        stride = _INFO_CHANGE_ENTRY.size
+        if index_entry.sectionL % stride:
+            raise ValueError(
+                f"InfoChangeStream length {index_entry.sectionL} is not a multiple of "
+                f"the {stride}-byte entry"
+            )
+        handle.seek(index_entry.offset, 0)
+        entries = (_INFO_CHANGE_ENTRY.unpack(_read_exact(handle, stride))
+                   for _ in range(index_entry.sectionL // stride))
+        position = index_entry.offset, stride
 
-    stride = _INFO_CHANGE_ENTRY.size
-    if index_entry.sectionL % stride:
-        raise ValueError(
-            f"InfoChangeStream length {index_entry.sectionL} is not a multiple of "
-            f"the {stride}-byte entry"
-        )
-    handle.seek(index_entry.offset, 0)
-    count = index_entry.sectionL // stride
     dynamic_packets: list[dict[str, object]] = []
-    for i in range(int(count)):
-        guid_raw, base_days, frac_days, internal_offset_start, packet_size = (
-            _INFO_CHANGE_ENTRY.unpack(_read_exact(handle, stride))
-        )
+    for i, (guid_raw, base_days, frac_days, *datefrac, internal_offset_start, packet_size) in enumerate(entries):
         guid_compact, guid_pretty = _mixed_endian_guid(guid_raw)
         seconds = base_days * DAY_SECONDS + frac_days - DATETIME_MINUS_FACTOR
         timestamp = _safe_posix_datetime(seconds)
         dynamic_packets.append(
             {
-                "offset": index_entry.offset + (i + 1) * stride,
+                "offset": position[0] + (i + 1) * position[1] if position else None,
                 "guid": guid_compact,
                 "guidAsStr": guid_pretty,
                 "date": timestamp,
-                # The entry has no third date double; kept for dict-shape compatibility.
-                "datefrac": None,
+                "datefrac": datefrac[0] if datefrac else None,
                 "internalOffsetStart": internal_offset_start,
                 "packetSize": packet_size,
                 "data": b"",
@@ -472,7 +518,10 @@ def _read_dynamic_packets(
         size = int(packet["packetSize"])
         if size <= 0:
             continue
-        static_packet = _lookup_static(static_packets, tag=packet["guidAsStr"])
+        if fixed_qi_file_size is not None:
+            static_packet = next(p for p in static_packets if p.tag.strip().upper() == packet["guidAsStr"])
+        else:
+            static_packet = _lookup_static(static_packets, tag=packet["guidAsStr"])
         if static_packet is None:
             continue
         sections = _main_index_by_section(main_index, static_packet.index)
@@ -2254,7 +2303,9 @@ def read_nervus_header(path: str | Path, *, include_qi_index2: bool = True):
                     main_index = _read_main_index(handle, qi_index_idx, nr_entries)
                     modern_index_read = bool(main_index)
                     info_guids = _read_info_guids(handle, static_packets, main_index)
-                    dynamic_packets = _read_dynamic_packets(handle, static_packets, main_index)
+                    dynamic_packets = _read_dynamic_packets(
+                        handle, static_packets, main_index, fixed_qi_file_size=file_size
+                    )
                     patient_info = _read_patient_info(handle, static_packets, main_index)
                     sig_info = _read_signal_info(handle, static_packets, main_index)
                     channel_info = _read_channel_info(handle, static_packets, main_index)

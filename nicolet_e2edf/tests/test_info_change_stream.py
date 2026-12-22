@@ -256,5 +256,35 @@ def test_zero_index_modern_parser_error_survives(tmp_path, monkeypatch):
     monkeypatch.setattr(hdr, "_read_qi_index", lambda *_: {"indexIdx": 128, "nrEntries": 1})
     monkeypatch.setattr(hdr, "_read_main_index", lambda *_: [MainIndexEntry(1, 64, 56, 56)])
     monkeypatch.setattr(hdr, "_read_info_guids", lambda *_: [])
-    with pytest.raises(ValueError, match="56 is not a multiple"):
+    with pytest.raises(ValueError, match="no unique supported entry layout"):
         hdr.read_nervus_header(path)
+
+
+@pytest.mark.parametrize("stride", [48, 56])
+def test_fixed_qi_info_changes_are_fragmented_by_section_and_validate_layout(stride):
+    c = Container()
+    c.place(OTHER_SECTION, b"wrong positional entry")
+    payload = ts_packet(["Fp1"])
+    if stride == 48:
+        entry = info_entry(TS_GUID, 11, len(payload))
+    else:
+        entry = struct.pack("<16sdddQQ", guid_bytes(TS_GUID), OLE_BASE_DAYS, 0.25, 0.5,
+                            11, len(payload))
+    c.stream(INFO_SECTION, entry, [19])
+    c.stream(TS_SECTION, b"\x00" * 11 + payload, [400, 900])
+    (decoded,) = hdr._read_dynamic_packets(
+        BytesIO(c.image), statics(), c.index, fixed_qi_file_size=len(c.image)
+    )
+    assert decoded["guidAsStr"] == TS_GUID
+    assert decoded["data"] == payload and decoded["dataComplete"]
+    assert decoded["datefrac"] == (None if stride == 48 else 0.5)
+
+
+@pytest.mark.parametrize(("guid", "offset"), [(UNKNOWN_GUID, 0), (TS_GUID, 1)])
+def test_fixed_qi_layout_rejects_bad_guid_or_range(guid, offset):
+    payload = ts_packet(["Fp1"])
+    c = Container()
+    c.place(INFO_SECTION, info_entry(guid, offset, len(payload)))
+    c.place(TS_SECTION, payload)
+    with pytest.raises(ValueError, match="no unique supported entry layout"):
+        hdr._read_dynamic_packets(BytesIO(c.image), statics(), c.index, fixed_qi_file_size=len(c.image))
