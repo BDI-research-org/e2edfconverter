@@ -318,26 +318,10 @@ def test_hypno03_partial_score_preserved():
     assert len(res) == 1 and len(res[0].epochs) == 12
 
 
-def test_hypno03_uniform_20s_grid_rejected_when_ge_10_epochs():
-    assert read_hypno([_std(n=12, dur=20)]) == []
-    # but the same grid with <10 epochs is accepted (arbitrary cut-off)
-    assert len(read_hypno([_std(n=9, dur=20)])) == 1
-
-
-@pytest.mark.xfail(strict=True, reason="HYPNO-03: a valid uniform 20 s (or 60 s) hypnogram with >=10 epochs is silently discarded by the 'at least half 30 s' heuristic")
 def test_hypno03_non30_uniform_grid_not_discarded():
     assert len(read_hypno([_std(n=12, dur=20)])) == 1
 
 
-def test_hypno03_first_section_only_truncates_multisection_hypnogram():
-    blob = hypno_blob([(2, 30, i) for i in range(1, 21)])
-    cut = 12 + 12 * 10  # first section ends cleanly after 10 records
-    res = read_hypno([blob], sections_per_blob=[[blob[:cut], blob[cut:]]])
-    assert len(res) == 1
-    assert len(res[0].epochs) == 10  # 20 scored epochs, 10 exported, no error / warning
-
-
-@pytest.mark.xfail(strict=True, reason="HYPNO-03: only index_entries[0] read; hypnogram spanning >1 main-index section is silently truncated")
 def test_hypno03_multisection_hypnogram_complete():
     blob = hypno_blob([(2, 30, i) for i in range(1, 21)])
     cut = 12 + 12 * 10
@@ -384,7 +368,7 @@ def test_gap_ordinary_event_is_shifted_by_gap(monkeypatch, tmp_path):
     e = ev(180, label="Mark", idstr="Mark", seg=1)
     path, _ = run_convert(monkeypatch, tmp_path, _gap_segments(), [e])
     _, _, tals = decode_tals(path)
-    on = [float(t[1]) for t in user_tals(tals)]
+    on = [float(t[1]) for t in user_tals(tals) if not t[3][0].startswith("Recording gap")]
     assert on == [130.0]
 
 
@@ -401,7 +385,7 @@ def test_gap_hypnogram_current_onset_is_original_clock(monkeypatch, tmp_path):
     scores = [sleep_info([(2, 30, 7)])]
     path, _ = run_convert(monkeypatch, tmp_path, _gap_segments(), [], sleep_scores=scores)
     _, _, tals = decode_tals(path)
-    assert [float(t[1]) for t in user_tals(tals)] == [180.0]
+    assert [float(t[1]) for t in user_tals(tals) if not t[3][0].startswith("Recording gap")] == [180.0]
 
 
 # ===========================================================================
@@ -433,14 +417,6 @@ def _ref_adjust(events):
     return out
 
 
-def test_event_dedup_current_behaviour_drops_second():
-    a = ev(10, label="", annotation="left arm jerk", seg=0)
-    b = ev(10, label="", annotation="right leg jerk", seg=0)
-    out = _kept([a, b])
-    assert [x.annotation for x in out] == ["left arm jerk"]  # second silently lost
-
-
-@pytest.mark.xfail(strict=True, reason="EVENT: dedup key (IDStr, onset ms, label) ignores annotation text and duration -> distinct events silently dropped")
 def test_event_dedup_keeps_events_differing_in_annotation_or_duration():
     _check_dedup_keeps_distinct(_kept)
 
@@ -488,7 +464,6 @@ def _check_before_first_sample(fn):
     assert all((x.date - T0).total_seconds() == -5.0 for x in out)
 
 
-@pytest.mark.xfail(strict=True, reason="EVENT: event 5 s before first sample (negative offset) is clamped to onset 0 s - time silently falsified")
 def test_event_before_first_sample_not_moved_to_zero():
     _check_before_first_sample(_kept)
 
@@ -505,7 +480,6 @@ def _check_gap_event(path):
     assert all(o <= 100.0 for o in on)
 
 
-@pytest.mark.xfail(strict=True, reason="EVENT-02: event inside removed gap keeps its segment-0 offset (120 s) and lands 20 s INTO segment 1 data")
 def test_event_inside_removed_gap_not_misplaced(monkeypatch, tmp_path):
     e = ev(120, label="InGap", idstr="InGap", seg=0)
     path, _ = run_convert(monkeypatch, tmp_path, _gap_segments(), [e])
@@ -519,13 +493,6 @@ def test_event_inside_gap_mutation_reference_passes(monkeypatch, tmp_path):
     _check_gap_event(path)
 
 
-def test_event_inside_gap_observed_onset(monkeypatch, tmp_path):
-    e = ev(120, label="InGap", idstr="InGap", seg=0)
-    path, _ = run_convert(monkeypatch, tmp_path, _gap_segments(), [e])
-    _, _, tals = decode_tals(path)
-    assert [float(t[1]) for t in user_tals(tals)] == [120.0]
-
-
 def test_event_no_segment_index_stays_on_file_time_not_gap_shifted(monkeypatch, tmp_path):
     """Event without segmentIndex keeps original-clock 180 s whereas the same event with idx=1 maps to 130 s."""
     a = ev(180, label="A", idstr="A", seg=1)
@@ -533,6 +500,7 @@ def test_event_no_segment_index_stays_on_file_time_not_gap_shifted(monkeypatch, 
     path, _ = run_convert(monkeypatch, tmp_path, _gap_segments(), [a, b])
     _, _, tals = decode_tals(path)
     by = {t[3][0]: float(t[1]) for t in user_tals(tals)}
+    assert by.pop("Recording gap: 50.000 s removed") == 100.0
     assert by == {"A": 130.0, "B": 180.0}
 
 
@@ -570,7 +538,7 @@ def test_split_path_skips_adjust_filters(monkeypatch, tmp_path):
     if not files:
         pytest.skip("split path produced no files with fake reader")
     split_n = len(user_tals(decode_tals(files[0])[2]))
-    assert default_n == 1   # paused dropped, duplicate collapsed
+    assert default_n == 2   # paused dropped, duplicate collapsed, one recording-gap mark
     assert split_n == 3     # nothing filtered in split mode
 
 
@@ -624,16 +592,14 @@ def test_events_oversized_length_resyncs_to_next_packet():
     assert [e.label for e in out] == ["OK"]
 
 
-def test_events_truncated_final_packet_lost_silently(caplog):
+def test_events_truncated_final_packet_is_reported(caplog):
     pkt = evt_packet(T0, label="LAST")
     with caplog.at_level(logging.DEBUG):
         out = read_events_from(evt_packet(T0, label="A") + pkt[:-20])
     assert [e.label for e in out] == ["A"]
-    # nothing at WARNING or above is emitted for the dropped event
-    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-@pytest.mark.xfail(strict=True, reason="EVENT-02: packets discarded as malformed/truncated (or length>1e6) produce no warning or count - drops are invisible")
 def test_events_dropped_packets_are_reported(caplog):
     pkt = evt_packet(T0, label="LAST")
     with caplog.at_level(logging.DEBUG):
@@ -646,19 +612,18 @@ def test_events_label_stripped_and_dash_placeholder_blanked():
     assert out[0].label == ""
 
 
-@pytest.mark.xfail(strict=True, reason="EVENT-N1: label field is not cut at first NUL; stale bytes after the terminator leak into label (and then into TAL / JSON)")
 def test_events_label_cut_at_first_nul():
     raw = ("Abc\x00Stale\x00".ljust(32, "\x00")).encode("utf-16le")
     out = read_events_from(evt_packet(T0, label_raw=raw))
     assert out[0].label == "Abc"
 
 
-def test_events_label_with_embedded_nul_corrupts_tal(tmp_path):
+def test_events_label_stops_at_embedded_nul(tmp_path):
     raw = ("Abc\x00Stale".ljust(32, "\x00")).encode("utf-16le")
     out = read_events_from(evt_packet(T0, label_raw=raw))
-    assert out[0].label == "Abc\x00Stale"
+    assert out[0].label == "Abc"
     _, _, tals = write_with(tmp_path / "n.edf", [ev(3, label=out[0].label, idstr="X")])
-    assert [t[3] for t in user_tals(tals)] != [["Abc: Stale"]]  # TAL truncated at the NUL; 'Stale' lost
+    assert "Stale" not in str(user_tals(tals))
 
 
 def test_events_annotation_text_truncated_at_nul_and_whitespace_only_dropped():
@@ -700,7 +665,6 @@ def test_events_segment_index_assignment_and_pre_first_segment():
 # normalisation (label loss)
 # ===========================================================================
 
-@pytest.mark.xfail(strict=True, reason="EVENT-N2: normalize_events blanks any label with no ASCII alphanumeric (CJK, Cyrillic, symbols) -> label text lost before export")
 def test_non_ascii_only_label_survives_normalisation():
     e = ev(5, label="癫痫发作", idstr="Annotation")
     (n,) = header.normalize_events([e])
@@ -744,20 +708,17 @@ def _check_control_chars(text_back):
     assert not any(c in text_back[0] for c in ("\x14", "\x15", "\x00"))
 
 
-@pytest.mark.xfail(strict=True, reason="ANN: TAL text is not escaped; 0x14 in an event label splits it into several annotations and corrupts the record")
 def test_tal_control_char_0x14_is_neutralised(tmp_path):
     _, _, tals = write_with(tmp_path / "c.edf", [ev(2, label="a\x14b", idstr="X")], n_samples=4)
     _check_control_chars(user_tals(tals)[0][3])
 
 
-@pytest.mark.xfail(strict=True, reason="ANN: NUL in TAL text terminates the TAL early; remainder is parsed as a bogus TAL")
 def test_tal_nul_is_neutralised(tmp_path):
     _, _, tals = write_with(tmp_path / "c.edf", [ev(2, label="a\x00b", idstr="X")], n_samples=4)
     ut = user_tals(tals)
     assert len(ut) == 1 and _check_control_chars(ut[0][3]) is None
 
 
-@pytest.mark.xfail(strict=True, reason="ANN: 0x15 in text parsed as duration separator of nothing / leaks into text")
 def test_tal_0x15_is_neutralised(tmp_path):
     _, _, tals = write_with(tmp_path / "c.edf", [ev(2, label="a\x15b", idstr="X")], n_samples=4)
     _check_control_chars(user_tals(tals)[0][3])
@@ -855,9 +816,9 @@ def test_json_annotation_keeps_label(tmp_path):
     assert "Anfall" in blob or "Seizure" in blob
 
 
-def test_gap_spanning_event_retains_source_duration(monkeypatch, tmp_path):
+def test_gap_spanning_event_duration_excludes_the_removed_gap(monkeypatch, tmp_path):
     event = ev(90, label="Span", idstr="Span", seg=0, duration=70)
     path, _ = run_convert(monkeypatch, tmp_path, _gap_segments(), [event])
     _, _, tals = decode_tals(path)
-    [(_, onset, duration, *_)] = user_tals(tals)
-    assert (float(onset), float(duration)) == (90.0, 70.0)
+    [(onset, duration)] = [(t[1], t[2]) for t in user_tals(tals) if not t[3][0].startswith("Recording gap")]
+    assert (float(onset), float(duration)) == (90.0, 20.0)  # 90..160 s on the clock, 50 s of it not recorded

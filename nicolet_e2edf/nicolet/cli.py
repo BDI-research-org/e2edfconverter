@@ -1048,16 +1048,17 @@ def _segment_events(
     segment: SegmentInfo,
     seg_idx: int,
 ) -> list[EventItem]:
-    if not events or not segment.date or not segment.duration:
+    if not events or not segment.date:
         return []
     seg_start = segment.date
-    seg_end = seg_start + timedelta(seconds=float(segment.duration))
+    seg_end = seg_start + timedelta(seconds=_segment_seconds(segment))
     selected: list[EventItem] = []
     for event in events:
-        if event.segmentIndex == seg_idx:
-            selected.append(event)
-            continue
-        if event.date and seg_start <= event.date < seg_end:
+        # The reader assigns each event to one segment; dates decide only without that.
+        if event.segmentIndex is not None:
+            if event.segmentIndex == seg_idx:
+                selected.append(event)
+        elif event.date and seg_start <= event.date < seg_end:
             selected.append(event)
     return selected
 
@@ -1536,6 +1537,67 @@ def _write_json_sidecar(
     sidecar_path.write_text(json.dumps(payload, indent=2))
 
 
+def _segment_seconds(segment: SegmentInfo) -> float:
+    """Length of a segment as written: its longest channel, or the stored duration without counts."""
+    counts, rates = segment.sampleCount, segment.samplingRate
+    if counts is None or rates is None or not np.size(counts) or np.size(counts) != np.size(rates):
+        return float(segment.duration)
+    counts, rates = np.asarray(counts, dtype=float), np.asarray(rates, dtype=float)
+    usable = np.isfinite(rates) & (rates > 0)
+    return float(np.max(counts[usable] / rates[usable])) if usable.any() else float(segment.duration)
+
+
+def _signal_time(moment: datetime, segments: Sequence[SegmentInfo], starts: Sequence[float]) -> float:
+    """Map a clock time to seconds on the joined signal, from which gaps are removed.
+
+    A moment inside a removed gap maps to the join. A moment before the first sample
+    or after the last keeps its true distance (negative before the start).
+    """
+    begun = [i for i, seg in enumerate(segments) if seg.date and seg.date <= moment]
+    idx = max(begun, key=lambda i: segments[i].date, default=0)
+    offset = (moment - segments[idx].date).total_seconds()
+    if idx < len(segments) - 1:
+        offset = min(offset, _segment_seconds(segments[idx]))
+    return starts[idx] + offset
+
+
+def _gap_events(segments: Sequence[SegmentInfo] | None, start_time: datetime | None) -> list[EventItem]:
+    """One annotation per join that hides recording time, so the EDF states where time is missing."""
+    marks: list[EventItem] = []
+    position = 0.0
+    for before, after in zip(segments or [], (segments or [])[1:]):
+        position += _segment_seconds(before)
+        if not (before.date and after.date and start_time):
+            continue
+        gap = (after.date - before.date).total_seconds() - _segment_seconds(before)
+        rates = [float(r) for r in np.atleast_1d(before.samplingRate) if r > 0]
+        tolerance = 1.5 / min(rates) if rates else 0.0  # stored durations round to a sample
+        if gap < -tolerance:
+            logger.warning("Segments overlap or are out of order; joined in stored order")
+        elif gap > tolerance:
+            marks.append(EventItem(
+                dateOLE=0.0, dateFraction=0.0, date=start_time + timedelta(seconds=position),
+                duration=0.0, user="", GUID="", label=f"Recording gap: {gap:.3f} s removed", IDStr="",
+            ))
+    return marks
+
+
+def _export_events(nrv_header, *, vendor_style: bool) -> list[EventItem]:
+    """All annotations of a whole-recording EDF, on the joined signal's time axis."""
+    segments, start = nrv_header.Segments, nrv_header.startDateTime
+    events = _adjust_events_for_gaps(nrv_header.Events, segments, start)
+    if vendor_style:
+        events = _filter_vendor_events(events)
+    gaps = _gap_events(segments, start)
+    stages = _sleep_stage_events(nrv_header.SleepScores, start)
+    if gaps and stages:
+        logger.warning(
+            "Hypnogram epochs are placed by epoch number; whether that number counts "
+            "the %d removed gap(s) is not established", len(gaps),
+        )
+    return list(normalize_events(events)) + stages + gaps
+
+
 def _adjust_events_for_gaps(
     events: Sequence[EventItem] | None,
     segments: Sequence[SegmentInfo] | None,
@@ -1550,7 +1612,7 @@ def _adjust_events_for_gaps(
     cumulative = 0.0
     for seg in segments:
         segment_starts.append(cumulative)
-        cumulative += float(seg.duration)
+        cumulative += _segment_seconds(seg)
 
     video_guids = {
         "{32F2469E-6792-4CAD-8E11-B7747688BB8B}",
@@ -1582,10 +1644,7 @@ def _adjust_events_for_gaps(
         if not event.date or not seg.date:
             adjusted.append(event)
             continue
-        offset = (event.date - seg.date).total_seconds()
-        if offset < 0:
-            offset = 0.0
-        onset = segment_starts[event.segmentIndex] + offset
+        onset = _signal_time(event.date, segments, segment_starts)
         if event.IDStr == "Review progress" and onset > 1.0:
             continue
         new_date = start_time + timedelta(seconds=onset)
@@ -1600,6 +1659,9 @@ def _adjust_events_for_gaps(
             event_label = event.label
             event_id = event.IDStr
             event_duration = event.duration
+            if event_duration and np.isfinite(event_duration) and 0 < event_duration < 1e9:
+                end = event.date + timedelta(seconds=float(event_duration))
+                event_duration = _signal_time(end, segments, segment_starts) - onset
         adjusted.append(
             EventItem(
                 dateOLE=event.dateOLE,
@@ -1616,7 +1678,8 @@ def _adjust_events_for_gaps(
                 rawLabel=event.rawLabel,
             )
         )
-        key = (event_id, round(onset, 3), event_label or "")
+        key = (event_id, round(onset, 3), event_label or "", event.annotation or "",
+               round(float(event_duration or 0.0), 3))
         if key in seen:
             adjusted.pop()
             continue
@@ -1674,6 +1737,7 @@ def convert_file(
     resolved_output = Path(output_path) if output_path else _candidate_output_path(input_path, output_dir, input_root)
     segments = nrv_header.Segments or []
     if split_by_segment and len(segments) > 1:
+        sleep_written = 0
         for seg_idx, segment in enumerate(segments):
             if status_cb:
                 status_cb(f"read data (segment {seg_idx + 1}/{len(segments)})")
@@ -1722,9 +1786,10 @@ def convert_file(
             segment_output = _segment_output_path(resolved_output, seg_idx, len(segments))
             segment_start = segment.date or nrv_header.startDateTime
             sleep_events = _sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime)
-            if sleep_events and segment_start and segment.duration:
-                seg_end = segment_start + timedelta(seconds=float(segment.duration))
+            if sleep_events and segment_start:
+                seg_end = segment_start + timedelta(seconds=_segment_seconds(segment))
                 sleep_events = [e for e in sleep_events if segment_start <= e.date < seg_end]
+            sleep_written += len(sleep_events)
             segment_events = list(segment_events) + sleep_events
             if status_cb:
                 status_cb(f"write edf (segment {seg_idx + 1}/{len(segments)})")
@@ -1750,6 +1815,12 @@ def convert_file(
                     events=segment_events,
                     nrv_header=nrv_header,
                 )
+        sleep_total = len(_sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime))
+        if sleep_written != sleep_total:
+            logger.warning(
+                "%d of %d hypnogram epochs start outside every segment and are not written",
+                sleep_total - sleep_written, sleep_total,
+            )
         logger.info(
             "Converted %s → %s (split into %d segments)",
             input_path.name,
@@ -1778,13 +1849,7 @@ def convert_file(
                 status_cb("notch filter")
             waveform = _notch_filter(waveform, float(fs), notch)
         waveform = _apply_ecg_polarity_correction(waveform, ecg_indices)
-        adjusted_events = _adjust_events_for_gaps(
-            nrv_header.Events, nrv_header.Segments, nrv_header.startDateTime
-        )
-        if vendor_style:
-            adjusted_events = _filter_vendor_events(adjusted_events)
-        adjusted_events = normalize_events(adjusted_events)
-        adjusted_events = list(adjusted_events) + _sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime)
+        adjusted_events = _export_events(nrv_header, vendor_style=vendor_style)
         if status_cb:
             status_cb("write edf")
         write_edf(
@@ -1817,13 +1882,7 @@ def convert_file(
                 for d, r in zip(ch_data_list, ch_rate_list)
             ]
         ch_data_list = _apply_ecg_polarity_correction(ch_data_list, ecg_indices)
-        adjusted_events = _adjust_events_for_gaps(
-            nrv_header.Events, nrv_header.Segments, nrv_header.startDateTime
-        )
-        if vendor_style:
-            adjusted_events = _filter_vendor_events(adjusted_events)
-        adjusted_events = normalize_events(adjusted_events)
-        adjusted_events = list(adjusted_events) + _sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime)
+        adjusted_events = _export_events(nrv_header, vendor_style=vendor_style)
         if status_cb:
             status_cb("write edf")
         write_edf(
@@ -1854,13 +1913,7 @@ def convert_file(
             fs = float(resample_to)
 
         waveform = _apply_ecg_polarity_correction(waveform, ecg_indices)
-        adjusted_events = _adjust_events_for_gaps(
-            nrv_header.Events, nrv_header.Segments, nrv_header.startDateTime
-        )
-        if vendor_style:
-            adjusted_events = _filter_vendor_events(adjusted_events)
-        adjusted_events = normalize_events(adjusted_events)
-        adjusted_events = list(adjusted_events) + _sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime)
+        adjusted_events = _export_events(nrv_header, vendor_style=vendor_style)
         if status_cb:
             status_cb("write edf")
         write_edf(

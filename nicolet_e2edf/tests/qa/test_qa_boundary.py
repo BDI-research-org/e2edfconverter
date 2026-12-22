@@ -635,8 +635,6 @@ def _write_with_duration(tmp_path, duration, name="d.edf"):
     return out
 
 
-@xf("B-EVT-1 [EXT #153; parent ANN]: edf_writer.py:173 only tests duration > 0, so +inf is serialised as the TAL duration 'inf' "
-    "(EDF+ requires decimal digits); the raw event duration double is never validated by header.py:_read_events")
 def test_B_EVT_1_nonfinite_duration_not_written_into_tal(tmp_path):
     out = _write_with_duration(tmp_path, float("inf"))
     bad = [d for d in _tal_durations(out) if not re.fullmatch(r"\d+(\.\d+)?", d)]
@@ -714,7 +712,9 @@ def test_B_EVT_4_hypnogram_epochs_whole_vs_split_pinned(tmp_path, monkeypatch):
     scores = sleep([(2, 30, i) for i in range(1, 10)])
     (tmp_path / "w").mkdir()
     rc, out = run_main_events(monkeypatch, tmp_path / "w", _gap_segments(), [], scores)
-    assert _hypno_onsets(next(out.glob("*.edf"))) == [0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0, 210.0, 240.0]
+    onsets = _hypno_onsets(next(out.glob("*.edf")))
+    onsets.remove(100.0)  # the recording-gap mark
+    assert onsets == [0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0, 210.0, 240.0]
     assert decode(next(out.glob("*.edf"))).n_records_actual == 200
     (tmp_path / "s").mkdir()
     rc, out = run_main_events(monkeypatch, tmp_path / "s", _gap_segments(), [], scores, extra=("--split-by-segment",))
@@ -722,8 +722,6 @@ def test_B_EVT_4_hypnogram_epochs_whole_vs_split_pinned(tmp_path, monkeypatch):
     assert _hypno_onsets(out / "case_seg2.edf") == [0.0, 30.0, 60.0, 90.0]  # 8 of 9 epochs: the one at 120 s is gone
 
 
-@xf("B-EVT-4b [EXT #148; parent HYPNO-2 x EVENT-02]: the split-mode filter (cli.py:1667-1669) drops hypnogram epochs that start inside a "
-    "removed gap while whole-file mode keeps them: dispositions differ per option and nothing is logged")
 def test_B_EVT_4b_dropped_gap_epochs_must_be_reported(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     scores = sleep([(2, 30, i) for i in range(1, 10)])
@@ -755,9 +753,6 @@ def test_B_EVT_6_event_exactly_on_segment_boundary_goes_to_exactly_one_split_fil
     assert user_tals(out / "case_seg1.edf") == [] and user_tals(out / "case_seg2.edf") == [(0.0, ["Mark"])]
 
 
-@xf("B-EVT-7 [EXT #158; parent SEG-01 (segment order not validated) x EVENT]: with out-of-order segment dates header._read_events assigns the "
-    "event the wrong segmentIndex (scan breaks at the first later-dated segment) and _segment_events selects by index OR date, so the same event "
-    "is written to BOTH split files, once at a negative onset")
 def test_B_EVT_7_out_of_order_segments_do_not_duplicate_events(tmp_path, monkeypatch):
     segs = [seg1hz(100, 10), seg1hz(0, 10)]  # accepted as-is by _read_segments (pinned elsewhere)
     events = E.read_events_from(E.evt_packet(T0.replace(tzinfo=None) + timedelta(seconds=5), label="", text="noteB"), segments=segs)
@@ -767,9 +762,6 @@ def test_B_EVT_7_out_of_order_segments_do_not_duplicate_events(tmp_path, monkeyp
     assert n == 1, f"one source event written {n} times: {placed}"
 
 
-@xf("B-EVT-8 [EXT #158; parent SEG-N1 x HYPNO-2/EVENT; LATENT: the real reader derives sampleCount from duration, so duration 0 normally "
-    "means no samples (see B-SPL-2); reachable only with an inconsistent header]: cli.py:1667 and _segment_events treat duration 0 as 'unknown': "
-    "ALL hypnogram epochs are copied into that segment's file (negative onsets) and its own events are dropped")
 def test_B_EVT_8_zero_duration_segment_in_split_mode(tmp_path, monkeypatch):
     s0, s1 = seg1hz(0, 100), seg1hz(150, 100)
     s1.duration = 0.0
@@ -834,15 +826,16 @@ def test_B_SPL_3_split_flag_with_one_segment_writes_unsuffixed_name_pinned(tmp_p
     assert sorted(p.name for p in out.glob("*.edf")) == ["rec.edf"] and res.name == "rec.edf"
 
 
-def test_B_DATE_TS_1_corrupt_segment_date_selects_earliest_tsinfo_pinned():
+def test_B_DATE_TS_1_corrupt_segment_date_is_refused():
     """Interaction DATE-01 x TS-02: an invalid segment date (-> 1970) is older than every dated TS packet, so
     _select_tsinfo_for_segment returns the FIRST packet (labels/gains of the wrong epoch of the recording) without a signal."""
     early = [TSEntry("EARLY", "EARLY", "R", 0.0, 0.0, 256.0, 0.07, "", False, 0.0)]
     late = [TSEntry("LATE", "LATE", "R", 0.0, 0.0, 512.0, 0.07, "", False, 0.0)]
     packets = [{"date": T0, "entries": early}, {"date": T0 + timedelta(hours=1), "entries": late}]
     good = hdr._select_tsinfo_for_segment(T0 + timedelta(hours=2), packets)
-    bad = hdr._select_tsinfo_for_segment(hdr._ole_to_datetime(float("nan")), packets)
-    assert good[0].label == "LATE" and bad[0].label == "EARLY"
+    assert good[0].label == "LATE"
+    with pytest.raises(ValueError, match="not a valid date"):
+        hdr._ole_to_datetime(float("nan"))
 
 
 # ===========================================================================

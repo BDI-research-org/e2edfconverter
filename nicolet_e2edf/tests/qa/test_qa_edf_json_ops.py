@@ -97,7 +97,6 @@ def test_edf_record_size_limit_fixed_by_longer_record_reference(tmp_path):
     assert oracle.decode(p).record_bytes <= 61440
 
 
-@pytest.mark.xfail(strict=True, reason="EDF-04: many events in one record inflate EVERY record past 61440 B with only 3 channels")
 def test_edf_worst_case_annotation_payload_reserved_in_every_record(tmp_path):
     ev = [_ev(2.2, annotation=f"event number {i:05d} with some text") for i in range(1500)]
     x = np.random.default_rng(2).normal(0, 5, (256 * 6, 3))
@@ -148,7 +147,6 @@ def test_edf_events_event_onset_and_duration_roundtrip(tmp_path):
     assert hit == [(3.25, 2.5, ["L: A"])]
 
 
-@pytest.mark.xfail(strict=True, reason="EDF-04N1: control chars (0x14/0x00/0x15) in event text are written into the TAL unescaped and corrupt it")
 def test_edf_event_text_with_tal_delimiters_is_sanitized(tmp_path):
     p = _write(tmp_path, np.random.default_rng(5).normal(size=(256 * 3, 1)), 256.0,
                annotations=[_ev(1.0, label=None, ident=None, annotation="a\x14b\x00c\x15d")])

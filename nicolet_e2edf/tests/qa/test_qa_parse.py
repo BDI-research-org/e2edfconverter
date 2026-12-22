@@ -586,7 +586,6 @@ def test_ts02_rate_change_inside_segment_geometry_reference():
     assert len(inside) == 1
 
 
-@pytest.mark.xfail(strict=True, reason="TS-02: a TSInfo change strictly inside a segment is neither modeled nor reported; first table silently wins")
 def test_ts02_change_inside_segment_not_silent(caplog):
     handle, sp, mi = _segment_stream([(_ole(T0), 120.0)])
     pk = [
@@ -632,7 +631,6 @@ def _assert_all_sections_read(read_segments):
     assert len(read_segments(handle, sp, mi, _one_ts())) == 2
 
 
-@pytest.mark.xfail(strict=True, reason="SEG-01: only the first SegmentStream section is read; later sections' segments are dropped")
 def test_seg01_multi_section_segment_stream():
     _assert_all_sections_read(hdr._read_segments)
 
@@ -664,7 +662,6 @@ def test_seg01_samplecount_is_rint_of_rate_times_duration_banker_rounding_pinned
     assert list(seg.sampleCount) == [2560]
 
 
-@pytest.mark.xfail(strict=True, reason="SEG-N1: NaN/negative segment duration accepted; sampleCount becomes INT_MIN / negative")
 @pytest.mark.parametrize("dur", [float("nan"), -5.0])
 def test_segn1_invalid_duration_rejected(dur):
     handle, sp, mi = _segment_stream([(_ole(T0), dur)])
@@ -710,7 +707,6 @@ def _assert_invalid_ole_not_epoch(fn):
         assert got is None or got != hdr.POSIX_EPOCH, f"{bad!r} silently became the Unix epoch"
 
 
-@pytest.mark.xfail(strict=True, reason="DATE-01: invalid OLE timestamp silently becomes 1970-01-01 (Unix epoch)")
 def test_date01_invalid_ole_must_not_become_epoch():
     _assert_invalid_ole_not_epoch(hdr._ole_to_datetime)
 
@@ -1022,14 +1018,12 @@ def _gap_edf(tmp_path, patch_cli, events, segs=GAP_SEGS, **hk):
     return Edf(cli.convert_file(rec, tmp_path / "out", []))
 
 
-@pytest.mark.xfail(strict=True, reason="TIME: a 3600 s gap is removed from a continuous 'EDF+C' file; no gap annotation, no EDF+D, no initial/inter-segment offset")
 def test_time_gap_must_be_represented_or_marked_discontinuous(tmp_path, patch_cli):
     e = _gap_edf(tmp_path, patch_cli, [ev(T0 + timedelta(seconds=3605), "SEG2", seg=1)])
     texts = " ".join(t for _, _, ts in e.event_tals() for t in ts).lower()
     assert e.reserved.startswith("EDF+D") or "gap" in texts or "discontin" in texts
 
 
-@pytest.mark.xfail(strict=True, reason="TIME-N1: event in the wall-clock gap keeps its wall offset (onset 1800 s) beyond the 8 s of data")
 def test_timen1_event_inside_gap_onset_within_data(tmp_path, patch_cli):
     e = _gap_edf(tmp_path, patch_cli, [ev(T0 + timedelta(seconds=1800), "INGAP", seg=0)])
     total = e.n_records * e.record_duration
@@ -1037,11 +1031,11 @@ def test_timen1_event_inside_gap_onset_within_data(tmp_path, patch_cli):
     assert onsets and all(0 <= o <= total for o in onsets)
 
 
-def test_time_event_before_first_segment_clamped_to_zero_pinned():
+def test_time_event_before_first_segment_keeps_its_distance():
     h = make_header(Path("x.e"), segs=GAP_SEGS)
     e = ev(T0 - timedelta(seconds=30), "PRE", seg=0)
     (out,) = cli._adjust_events_for_gaps([e], h.Segments, h.startDateTime)
-    assert out.date == T0  # a 30 s-early event is silently moved to t=0
+    assert out.date == T0 - timedelta(seconds=30)
 
 
 def test_time_event_without_segment_index_keeps_wall_clock_pinned():
@@ -1059,7 +1053,6 @@ def _starts_by_samples(segs):
     return out
 
 
-@pytest.mark.xfail(strict=True, reason="TIME-N2: event onsets accumulate stored segment duration, not the sample count actually written")
 def test_timen2_offsets_follow_actual_sample_counts():
     # seg 1 header duration 10 s but only 2048 samples @256 Hz (= 8 s) are present
     h = make_header(Path("x.e"), rates=(256.0,),
@@ -1068,14 +1061,6 @@ def test_timen2_offsets_follow_actual_sample_counts():
     e = ev(T0 + timedelta(seconds=21), "S2", seg=1)
     (out,) = cli._adjust_events_for_gaps([e], h.Segments, h.startDateTime)
     assert (out.date - T0).total_seconds() == pytest.approx(_starts_by_samples(h.Segments)[1] + 1.0)  # 9.0 expected
-
-
-def test_timen2_mutation_sample_based_starts_reference_gives_9s():
-    h = make_header(Path("x.e"), rates=(256.0,), segs=((T0, 10.0), (T0 + timedelta(seconds=20), 10.0)),
-                    sample_counts=([2048], [2560]))
-    assert _starts_by_samples(h.Segments)[1] + 1.0 == 9.0
-    (out,) = cli._adjust_events_for_gaps([ev(T0 + timedelta(seconds=21), "S2", seg=1)], h.Segments, h.startDateTime)
-    assert (out.date - T0).total_seconds() == 11.0  # current behaviour: 2 s too late
 
 
 @pytest.mark.skip(reason="needs Computerome: TIME population")

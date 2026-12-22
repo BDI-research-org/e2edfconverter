@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
@@ -17,6 +18,10 @@ _MONTH_ABBR = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN",
                "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 
 logger = logging.getLogger(__name__)
+
+_TAL_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+# Annotation bytes one record may need before later records take the overflow.
+_MAX_TAL_BYTES = 2048
 
 _SFREQ_INT_TOL = 1e-6
 _MAX_RECORD_SECONDS = 60
@@ -209,7 +214,7 @@ def _format_event_tal(event: EventItem, recording_start: datetime) -> bytes:
     
     # Duration is optional, format: \x15<duration>
     duration = ""
-    if event.duration is not None and event.duration > 0:
+    if event.duration is not None and np.isfinite(event.duration) and event.duration > 0:
         duration = f"\x15{event.duration:.6f}"
     
     event_id, label, annotation = canonical_event_text(event)
@@ -221,6 +226,8 @@ def _format_event_tal(event: EventItem, recording_start: datetime) -> bytes:
     elif event_id and not description_parts:
         description_parts.append(event_id)
     text = ": ".join(part for part in description_parts if part) or "Event"
+    # NUL, 0x14 and 0x15 delimit TALs. EDF+ allows only tab, LF and CR below 0x20.
+    text = _TAL_CONTROL.sub(" ", text)
     
     # TAL format: <onset><duration>\x14<annotation>\x14\x00
     return f"{onset}{duration}\x14{text}\x14\x00".encode("utf-8", "ignore")
@@ -275,42 +282,47 @@ def _distribute_events_to_records(
     return events_per_record
 
 
-def _calculate_max_annotation_samples(
+def _pack_annotations(
     events: Sequence[EventItem] | None,
     recording_start: datetime,
     n_records: int,
     record_duration: float,
-) -> int:
-    """Calculate the maximum number of annotation samples needed per record.
-    
-    All records must have the same number of annotation samples (EDF requirement).
-    We calculate the worst-case size and use that for all records.
+) -> list[bytes]:
+    """Return each record's TAL bytes, time-keeper first.
+
+    Every record reserves the size of the fullest one. Events stay in the record that
+    spans their onset while it holds at most ``_MAX_TAL_BYTES``; the excess moves to
+    records with room. A TAL carries its own onset, so its record does not change its time.
     """
-    events_per_record = _distribute_events_to_records(
-        events, recording_start, n_records, record_duration
-    )
-    
-    max_bytes = 0
-    for record_idx, record_events in enumerate(events_per_record):
-        # Time-keeper TAL for this record
-        record_start_time = record_idx * record_duration
-        time_keeper = _format_time_keeper_tal(record_start_time)
-        
-        # Event TALs for this record
-        event_tals = b"".join(
-            _format_event_tal(event, recording_start)
-            for event in record_events
-        )
-        
-        total_bytes = len(time_keeper) + len(event_tals)
-        max_bytes = max(max_bytes, total_bytes)
-    
-    # Minimum size for time-keeper TAL even with no events
-    min_bytes = len(_format_time_keeper_tal(0.0))
-    max_bytes = max(max_bytes, min_bytes)
-    
-    # Convert bytes to samples (2 bytes per sample, round up)
-    return (max_bytes + 1) // 2
+    records = [
+        [_format_time_keeper_tal(i * record_duration)] for i in range(n_records)
+    ]
+    used = [len(record[0]) for record in records]
+    tals = [
+        [_format_event_tal(event, recording_start) for event in group]
+        for group in _distribute_events_to_records(events, recording_start, n_records, record_duration)
+    ]
+    sizes = [used[i] + sum(map(len, group)) for i, group in enumerate(tals)]
+    limit = _MAX_TAL_BYTES
+    if max(sizes) > limit:
+        longest = max(used) + max(len(tal) for group in tals for tal in group)
+        mean = -(-sum(sizes) // n_records)
+        limit = max(limit, longest, mean + longest)
+    overflow: list[bytes] = []
+    for i, group in enumerate(tals):
+        for tal in group:
+            if used[i] + len(tal) <= limit:
+                records[i].append(tal)
+                used[i] += len(tal)
+            else:
+                overflow.append(tal)
+    i = 0
+    for tal in overflow:
+        while used[i] + len(tal) > limit:
+            i = i + 1  # the mean + longest limit guarantees room before the end
+        records[i].append(tal)
+        used[i] += len(tal)
+    return [b"".join(record) for record in records]
 
 
 def write_edf(
@@ -392,9 +404,8 @@ def write_edf(
     # Calculate annotation signal size (must be same for all records)
     annotation_samples = 0
     if include_annotations:
-        annotation_samples = _calculate_max_annotation_samples(
-            annotations, start, n_records, record_duration
-        )
+        record_tals = _pack_annotations(annotations, start, n_records, record_duration)
+        annotation_samples = (max(map(len, record_tals)) + 1) // 2
         # Ensure minimum size for time-keeper TAL
         annotation_samples = max(annotation_samples, 8)
 
@@ -531,13 +542,6 @@ def write_edf(
         -32768, 32767,
     ).astype("<i2")
     
-    # Pre-distribute annotations to records if needed
-    events_per_record = None
-    if include_annotations:
-        events_per_record = _distribute_events_to_records(
-            annotations, start, n_records, record_duration
-        )
-    
     # Decide up front whether the fast uniform path applies: every channel must
     # share one samples-per-record AND one array length (a ragged tail would
     # break the stacked record slice).
@@ -618,18 +622,8 @@ def write_edf(
                     handle.write(signal.tobytes())
 
             # Write annotation signal for this record if included
-            if include_annotations and events_per_record is not None:
-                # Build TAL bytes for this record
-                record_start_time = record_idx * record_duration
-                time_keeper = _format_time_keeper_tal(record_start_time)
-                
-                # Add event TALs for events in this record
-                event_tals = b"".join(
-                    _format_event_tal(event, start)
-                    for event in events_per_record[record_idx]
-                )
-                
-                tal_bytes = time_keeper + event_tals
+            if include_annotations:
+                tal_bytes = record_tals[record_idx]
                 annotation_signal = _build_annotation_signal(tal_bytes, annotation_samples)
                 handle.write(annotation_signal.tobytes())
     
