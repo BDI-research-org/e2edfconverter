@@ -16,7 +16,6 @@ from __future__ import annotations
 import inspect
 import json
 import struct
-import types as pytypes
 from datetime import datetime
 from pathlib import Path
 
@@ -67,61 +66,13 @@ def write_native(tmp_path: Path, arrays, rates, writer=write_edf, name="n.edf"):
     return decode(out)
 
 
-def fixed_writer():
-    """Build an in-memory copy of edf_writer with the upstream 0.4.3 AMP fix applied
-    (mutation sanity: proves the AMP tests are satisfiable and not bad tests)."""
-    src = inspect.getsource(edf_writer)
-    helper = '''
-def _edf_header_float(value, length=8):
-    return float(_format_float(float(value), length).decode("ascii").strip())
-
-
-def _edf_physical_bound(value, *, lower):
-    text = _format_float(float(value), 8).decode("ascii").strip()
-    stored = float(text)
-    needs = stored > value if lower else stored < value
-    if not needs:
-        return stored
-    decimals = len(text.partition(".")[2]) if "." in text else 0
-    step = 10.0 ** -decimals
-    direction = -1.0 if lower else 1.0
-    for _ in range(4):
-        stored = _edf_header_float(stored + direction * step)
-        if (lower and stored <= value) or (not lower and stored >= value):
-            return stored
-    raise ValueError("Unable to represent an outward EDF physical bound")
-
-
-def _channel_label('''
-    assert src.count("\ndef _channel_label(") == 1
-    src = src.replace("\ndef _channel_label(", helper, 1)
-    old = "    physical_diff = np.maximum(physical_max - physical_min, 1.0)\n"
-    new = (
-        "    physical_min = np.asarray([_edf_physical_bound(v, lower=True) for v in physical_min])\n"
-        "    physical_max = np.asarray([_edf_physical_bound(v, lower=False) for v in physical_max])\n"
-        "    equal_mask = physical_min == physical_max\n"
-        "    if np.any(equal_mask):\n"
-        "        physical_max = np.where(equal_mask, physical_min + 1.0, physical_max)\n"
-        "    physical_diff = physical_max - physical_min\n"
-    )
-    assert src.count(old) == 1
-    src = src.replace(old, new, 1)
-    mod = pytypes.ModuleType("nicolet_e2edf.nicolet._edf_writer_fixed")
-    mod.__package__ = "nicolet_e2edf.nicolet"
-    mod.__file__ = edf_writer.__file__
-    exec(compile(src, "edf_writer_fixed", "exec"), mod.__dict__)
-    return mod.write_edf
-
-
 # ---------------------------------------------------------------------------
 # AMP-1  (CONFIRMED, silent-corruption): physical span floored at 1 for encoding,
 # but the true (<1) span is declared in the header -> amplitude squashed by `span`.
 # edf_writer.py:421-435 (`np.maximum(physical_max - physical_min, 1.0)` at 435)
 # ---------------------------------------------------------------------------
-AMP1 = pytest.mark.xfail(strict=True, reason="AMP-1: encoding span floored at 1.0 while header declares true span<1; decoded amplitude scaled by the span")
 
 
-@AMP1
 @pytest.mark.parametrize("span", [0.023, 0.3, 0.99])
 def test_amp1_subunit_span_uniform_path(tmp_path, span):
     # upstream test_subunit_uv_round_trip_within_half_lsb (ported; oracle instead of pyedflib)
@@ -130,7 +81,6 @@ def test_amp1_subunit_span_uniform_path(tmp_path, span):
     assert half_lsb_ok(sig, truth), (max_err(sig, truth), lsb_of(sig))
 
 
-@AMP1
 def test_amp1_subunit_span_native_path(tmp_path):
     # native path (different per-channel rates)
     a = np.linspace(-0.4, -0.1, 8)
@@ -138,18 +88,6 @@ def test_amp1_subunit_span_native_path(tmp_path):
     doc = write_native(tmp_path, [a, b], [8.0, 16.0])
     sa = doc.data_signals()[0]
     assert half_lsb_ok(sa, a.astype(np.float32).astype(np.float64)), max_err(sa, a)
-
-
-def test_amp1_quantified_amplitude_ratio_equals_span(tmp_path):
-    """Pin the measured defect: decoded peak-to-peak == true p2p * span (span<1)."""
-    for span in (0.023, 0.3, 0.99):
-        _d, sig, truth = write_one(tmp_path, np.linspace(0, span, 8), 8.0)
-        ratio = np.ptp(sig.physical[:8]) / np.ptp(truth)
-        assert ratio == pytest.approx(sig.physmax - sig.physmin, rel=1e-3)
-        assert ratio < 1.0
-    # worst absolute error for span 0.3 is 70% of the signal amplitude
-    _d, sig, truth = write_one(tmp_path, np.linspace(0, 0.3, 8), 8.0)
-    assert max_err(sig, truth) == pytest.approx(0.21, abs=1e-3)
 
 
 def test_amp1_span_ge_1_is_unaffected(tmp_path):
@@ -184,17 +122,6 @@ def test_amp1_annotation_channel_header_and_bytes(tmp_path):
     )
 
 
-def test_amp1_mutation_sanity_upstream_fix_passes(tmp_path):
-    """The identical assertions pass against a hand-patched in-memory writer."""
-    fixed = fixed_writer()
-    for span in (0.023, 0.3, 0.99):
-        _d, sig, truth = write_one(tmp_path, np.linspace(0, span, 8), 8.0, writer=fixed, name=f"f{span}.edf")
-        assert half_lsb_ok(sig, truth)
-    a = np.linspace(-0.4, -0.1, 8)
-    doc = write_native(tmp_path, [a, np.arange(16.0)], [8.0, 16.0], writer=fixed, name="fn.edf")
-    assert half_lsb_ok(doc.data_signals()[0], a.astype(np.float32).astype(np.float64))
-
-
 def test_amp1_header_screen_is_not_proof():
     pytest.skip("needs Computerome: AMP-1 exposure screen; see report (parse physmin/physmax of converted EDFs; count channels with 0<span<1)")
 
@@ -204,7 +131,6 @@ def test_amp1_header_screen_is_not_proof():
 # decimal / integer for wide values, truncation by _pad) differ from the in-memory
 # bounds used for encoding.  edf_writer.py:121-140, 469-470 vs 421-435.
 # ---------------------------------------------------------------------------
-AMP2 = pytest.mark.xfail(strict=True, reason="AMP-2: encoding uses unrounded bounds, header stores rounded/truncated 8-char bounds; decode error exceeds 0.5 LSB")
 
 AMP2_CASES = {
     "upstream_10.0004": [10.0004, 11.0, 12.34567, 10.5],
@@ -213,49 +139,51 @@ AMP2_CASES = {
 }
 
 
-@AMP2
 @pytest.mark.parametrize("case", sorted(AMP2_CASES))
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_amp2_decode_within_half_lsb_of_exact_header_bounds(tmp_path, case, dtype):
     _d, sig, truth = write_one(tmp_path, AMP2_CASES[case], 4.0, dtype=dtype)
     assert half_lsb_ok(sig, truth), (case, max_err(sig, truth), lsb_of(sig))
+    np.testing.assert_array_equal(sig.digital, np.rint((truth - sig.physmin) / lsb_of(sig) + sig.digmin))
 
 
-def test_amp2_quantified_error_bound(tmp_path):
-    """Pin the measured relation: err <= 0.5*lsb + |d_min| + |d_span| (the header
-    rounding), and for a typical 300 uV-span channel the extra term is <= ~0.001 uV
-    (<~20% of an LSB).  Wide / negative-thousand ranges lose decimals (1 decimal)."""
-    rng = np.random.default_rng(0)
-    worst_ratio = 0.0
-    for scale in (50, 200, 1000, 5000):
-        x = rng.normal(0, scale, 512)
-        _d, sig, truth = write_one(tmp_path, x, 512.0, name=f"q{scale}.edf")
-        dmin = abs(sig.physmin - truth.min())
-        dspan = abs((sig.physmax - sig.physmin) - (truth.max() - truth.min()))
-        err = max_err(sig, truth)
-        assert err <= 0.5 * lsb_of(sig) + dmin + dspan + 1e-9
-        worst_ratio = max(worst_ratio, err / lsb_of(sig))
-    # >0.5 LSB (not exact-half-LSB) is observed for at least one realistic channel
-    assert worst_ratio > 0.5
-
-
-@AMP2
 def test_amp2_header_pmin_lt_pmax_when_span_below_rounding(tmp_path):
     """Span 1e-5 uV: both bounds serialise to '0' -> pmin == pmax (invalid EDF, zero scale)."""
     _d, sig, _t = write_one(tmp_path, np.linspace(0, 1e-5, 8), 8.0)
     assert sig.physmin < sig.physmax
 
 
-@AMP2
 @pytest.mark.parametrize("lo,hi", [(0.0, 1e8), (-2e7, 2e7), (1e9, 1e9 + 3)])
 def test_amp2_8char_width_truncation_corrupts_bounds(tmp_path, lo, hi):
-    """_format_float falls back to str(int(v)) and _pad silently truncates to 8
-    chars: 1e8 -> '10000000' (x0.1), -2e7 -> '-2000000'.  Decoded amplitude is wrong
-    by orders of magnitude with no error."""
+    """Wide endpoints round trip through the independent disk decoder."""
     x = np.linspace(lo, hi, 16)
     _d, sig, truth = write_one(tmp_path, x, 16.0)
-    assert half_lsb_ok(sig, truth) or max_err(sig, truth) < 0.01 * (hi - lo), (
-        sig.physmin_text, sig.physmax_text, max_err(sig, truth))
+    assert sig.physmin <= truth.min() <= truth.max() <= sig.physmax
+    assert half_lsb_ok(sig, truth)
+    expected_codes = np.rint((truth - sig.physmin) / lsb_of(sig) + sig.digmin)
+    np.testing.assert_array_equal(sig.digital, expected_codes)
+
+
+
+@pytest.mark.parametrize("bounds", [(-0.4, -0.1), (10.0004, 12.34567), (-2e7, 2e7), (0.0, 1e-5), (-200.0, 200.0)])
+def test_amp_edflib_agrees_with_disk_oracle(tmp_path, bounds):
+    pyedflib = pytest.importorskip("pyedflib")
+    _, sig, truth = write_one(tmp_path, np.linspace(*bounds, 16), 16.0)
+    with pyedflib.EdfReader(str(tmp_path / "a.edf")) as reader:
+        assert reader.getSignalLabels() == [sig.label]
+        assert reader.getSampleFrequency(0) == 16.0
+        assert reader.getPhysicalMinimum(0) == sig.physmin
+        assert reader.getPhysicalMaximum(0) == sig.physmax
+        np.testing.assert_array_equal(reader.readSignal(0, digital=True), sig.digital)
+        np.testing.assert_allclose(reader.readSignal(0), sig.physical, rtol=2e-15, atol=1e-12)
+    assert half_lsb_ok(sig, truth)
+
+
+def test_amp_writer_rejects_unrepresentable_finite_range(tmp_path):
+    path = tmp_path / "unrepresentable.edf"
+    with pytest.raises(ValueError, match="Physical bound cannot be represented"):
+        write_edf(path, np.array([[0.0], [np.finfo(np.float64).max]]), 2.0, ["C1"])
+    assert not path.exists()
 
 
 def test_amp2_width_truncation_measured(tmp_path):
@@ -269,24 +197,6 @@ def test_amp2_width_truncation_measured(tmp_path):
     assert edf_writer._format_float(1234.5678, 8).decode().strip() == "1234.568"
     assert edf_writer._format_float(-1234.5678, 8).decode().strip() == "-1234.6"
     assert edf_writer._format_float(-1234.5432, 8).decode().strip() == "-1234.5"  # inward for a min
-
-
-def test_amp2_mutation_sanity_upstream_fix_passes(tmp_path):
-    fixed = fixed_writer()
-    for name, case in AMP2_CASES.items():
-        for dtype in (np.float64, np.float32):
-            _d, sig, truth = write_one(tmp_path, case, 4.0, writer=fixed, dtype=dtype, name=f"{name}{dtype.__name__}.edf")
-            assert half_lsb_ok(sig, truth), (name, dtype)
-
-
-def test_amp2_upstream_fix_does_not_cover_width_truncation(tmp_path):
-    """Finding: the upstream 0.4.3 fix still truncates 9+ char bounds (1e8)."""
-    fixed = fixed_writer()
-    try:
-        _d, sig, truth = write_one(tmp_path, np.linspace(0, 1e8, 16), 16.0, writer=fixed, name="w.edf")
-    except ValueError:
-        return  # raising is acceptable (loud)
-    assert not half_lsb_ok(sig, truth)
 
 
 # ---------------------------------------------------------------------------

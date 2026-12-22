@@ -118,6 +118,21 @@ def patch_edf(path: Path, sig_pos: int, fn):
     return out
 
 
+def inject_amp1(path):
+    signal = edf_oracle.decode(path).data_signals()[0]
+    span = signal.physmax - signal.physmin
+    return patch_edf(path, 0, lambda _, codes: np.rint((codes.astype(float) + 32768) * span) - 32768)
+
+
+def inject_amp2(path, minimum, maximum):
+    raw = bytearray(path.read_bytes())
+    n = int(raw[252:256])
+    for offset, text in ((104, minimum), (112, maximum)):
+        start = 256 + offset * n
+        raw[start:start + 8] = text.encode("ascii").ljust(8)
+    path.write_bytes(raw)
+
+
 # ---------------------------------------------------------------------------------------------
 # (1) clean conversion
 # ---------------------------------------------------------------------------------------------
@@ -162,7 +177,7 @@ def test_partial_last_record_is_pad_to_record_not_a_mismatch(R):
 # ---------------------------------------------------------------------------------------------
 def test_amp1_span_below_one_and_squashed_amplitude(R):
     h, edf = R.build([rng_raw(80, -3000, 3000)], scales=[1e-4], labels=["Fp1"], fs=FS)
-    rec, _ = R.one(h, edf)
+    rec, _ = R.one(h, inject_amp1(edf))
     hs = chan(rec)["metrics"]["edf_header_span"]
     assert hs["verdict"] == BAD and hs["cls"] == "span_lt_1" and 0 < hs["span"] < 1
     ar = wmetrics(rec, "amplitude_ratio")["start"]
@@ -177,12 +192,14 @@ def test_amp2_bound_text_truncation(R):
     raw = rng_raw(80, -3000, 3000)
     raw[0], raw[1] = -10000, 4000
     h, edf = R.build([raw], scales=[0.12345432], labels=["Fp1"], fs=FS)
+    inject_amp2(edf, "-1234.5", "493.817")
     rec, _ = R.one(h, edf)
     st = wmetrics(rec, "physical_error")["start"]
     assert st["verdict"] == BAD and st["max_abs_err_lsb"] > 0.5
     assert wmetrics(rec, "edf_bound_exceedance")["start"]["verdict"] == BAD  # inward-rounded minimum
     # a 9+ character bound loses digits: gross, not explained by rounding
     h2, edf2 = R.build([np.array([-32768, 32767] * 40, "<i2")], scales=[5000.0], labels=["Fp1"], fs=FS)
+    inject_amp2(edf2, "-1638400", "16383500")
     rec2, _ = R.one(h2, edf2)
     pe = wmetrics(rec2, "physical_error")["start"]
     assert pe["verdict"] == BAD and pe["cls"] == "gross"

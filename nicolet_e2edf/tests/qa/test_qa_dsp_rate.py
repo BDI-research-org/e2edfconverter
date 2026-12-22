@@ -768,13 +768,12 @@ def test_pad_nonfinite_observed_zero_and_range_widened(tmp_path):
     assert abs(s.physical[5]) < 0.01 and s.physmin == 0.0  # data range 200..264 widened to 0..264
 
 
-@pytest.mark.xfail(strict=True, reason="PAD-N1: physical_diff is clamped to >=1.0 for scaling but the header still declares the true (<1 uV) range, so sub-microvolt channels decode with amplitude scaled by the range (0.4x here)")
 def test_padn1_sub_microvolt_range_channel_amplitude(tmp_path):
     n = 1280
     x = (0.2 * np.sin(2 * np.pi * 5 * np.arange(n) / 128.0)).astype(np.float32)[:, None]  # +-0.2 uV
     ew.write_edf(tmp_path / "s.edf", x, 128.0, ["C3"])
     s = decode(tmp_path / "s.edf").data_signals()[0]
-    assert np.max(np.abs(s.physical - x[:, 0])) < 1e-3  # observed error ~0.16 (amplitude 0.4x, offset)
+    assert np.max(np.abs(s.physical - x[:, 0])) < 1e-3
 
 
 def test_padn1_mutation_unclamped_scale_reference_passes(tmp_path):
