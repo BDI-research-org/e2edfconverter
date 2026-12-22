@@ -213,6 +213,14 @@ def test_events_gap_not_applied_detected(monkeypatch, tmp_path):
 def test_hypno1_990_vs_2970_clock_detected_with_ratio(monkeypatch, tmp_path):
     blob = hypno_blob([(2, 30, i) for i in range(1, 100)] + [(2, 10, 100)])
     c = build_case(tmp_path, [(0, 2980)], hypno=[blob])
+    corrected = cli._sleep_stage_events
+
+    def historical(scores, start):
+        events = corrected(scores, start)
+        events[-1].date = start + timedelta(seconds=990)
+        return events
+
+    monkeypatch.setattr(cli, "_sleep_stage_events", historical)
     edf, js = convert(monkeypatch, c)
     _, rec, _ = run_tool(monkeypatch, tmp_path, c, edf, js, extra=("--attribute-extras",))
     clk = rec["checks"]["hypno.clock"]
@@ -589,3 +597,16 @@ def test_missing_event_cannot_steal_reordered_exact_tal():
     ]
     observed = [{"onset": 13.0, "dur": 2.0}, {"onset": 11.0, "dur": 1.0}]
     assert pair_events(expected, observed, {"same": [1, 0]}, 5.0) == {1: 1, 2: 0}
+
+
+def test_unmatched_tal_normalized_text_requires_unique_timestamp_and_duration():
+    tal = {"normalized": "clinical marker", "onset": 90.0, "dur": 1.0, "unmatched_peers": []}
+    source = {"i": 1, "t": 120.0, "on": 90.0, "adj_on": 90.0, "dur": 1.0,
+              "cat": "in_segment", "type_cls": "other", "survives": True, "vendor_survives": True,
+              "source_text": {qa_events.text_signature(" Clinical  MARKER\x00 ")}}
+    classify = qa_events.attribute_unmatched
+    assert classify(tal, [source], 0)["status"] == "normalized_source_text_and_time"
+    assert classify(tal, [dict(source, source_text={"unrelated"})], 0)["status"] == "timing_only"
+    assert classify(dict(tal, dur=2), [source], 0)["status"] == "no_source_candidate"
+    assert classify(tal, [source, dict(source, i=2)], 0)["status"] == "ambiguous_normalized_match"
+    assert classify(dict(tal, unmatched_peers=[tal, tal]), [source], 0)["status"] == "ambiguous_repeated_tal"

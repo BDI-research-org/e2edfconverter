@@ -197,6 +197,34 @@ def raw_event_walk(stream: bytes):
     return evs, stream.count(EVT_GUID)
 
 
+def text_signature(text):
+    return " ".join(text.replace("\x00", "").casefold().split())
+
+
+def attribute_unmatched(tal, candidates, wall0):
+    """Classify normalized-text candidates separately from timing-only hints."""
+    text = tal["normalized"]
+    timings = []
+    for event in candidates:
+        wall = event["t"] - wall0 if event["t"] is not None and wall0 is not None else None
+        axes = [axis for axis, onset in (("data", event["adj_on"]), ("wall", wall), ("mapped", event["on"]))
+                if onset is not None and abs(onset - tal["onset"]) <= TOL_MS]
+        if axes and abs(event["dur"] - tal["dur"]) <= TOL_MS:
+            timings.append((event, axes))
+    matching = [(event, axes) for event, axes in timings if text and text in event["source_text"]]
+    result = {"timing_candidates": len(timings), "normalized_text_and_timing_candidates": len(matching)}
+    if len(matching) == 1:
+        event, axes = matching[0]
+        if sum(other["onset"] == tal["onset"] and other["dur"] == tal["dur"]
+               and other["normalized"] == text for other in tal["unmatched_peers"]) > 1:
+            return dict(result, status="ambiguous_repeated_tal")
+        return dict(result, status="normalized_source_text_and_time", axes=axes, source_ordinal=event["i"],
+                    source_type=event["type_cls"], source_category=event["cat"],
+                    pinned_default=event["survives"], pinned_vendor=event["vendor_survives"])
+    status = "ambiguous_normalized_match" if matching else "timing_only" if timings else "no_source_candidate"
+    return dict(result, status=status)
+
+
 def raw_event_unix(e) -> float | None:
     if not (math.isfinite(e["ole"]) and math.isfinite(e["frac"])) or e["ole"] <= 0:
         return None
@@ -577,6 +605,16 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
                 records_with_residual_bytes=edf["records_with_residual"], truncated_read=edf["truncated"])
             flag(rec, "tal_timekeeper_axis_deviation", dev > 1e-6 or missing_tk > 0)
             flag(rec, "tal_outside_own_record_window", outside > 0)
+            if outside and getattr(args, "attribute_extras", False):
+                rec["tal_record_evidence"] = [
+                    {"record": t["rec"], "onset": t["onset"], "duration": t["dur"],
+                     "stage": t["text"].startswith(STAGE_PREFIX.encode()),
+                     "inside_file": 0 <= t["onset"] < rd * edf["n_records_actual"],
+                     "tal_sha256": hasher(t["text"])}
+                    for t in edf["tals"]
+                    if not (t["rec"] * rd - 1e-6 <= t["onset"] < (t["rec"] + 1) * rd + 1e-6)
+                ]
+
             flag(rec, "tal_negative_onset", negative > 0)
             flag(rec, "tal_malformed_record", edf["records_without_tal"] > 0 or edf["records_with_residual"] > 0)
 
@@ -591,6 +629,8 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
                 s = txt.decode("utf-8", "replace")
             ctl = bool(CTRL_BYTES.search(txt))
             item = {"onset": t["onset"], "dur": t["dur"] or 0.0, "key": hasher(txt), "ctl": ctl}
+            if getattr(args, "attribute_extras", False):
+                item.update(normalized=text_signature(s), record=t["rec"])
             if s.startswith(STAGE_PREFIX):
                 item["cls"] = s[len(STAGE_PREFIX):].strip()[:3]
                 edf_stage.append(item)
@@ -694,6 +734,15 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
             ex["type_cls"] = ex["type"] if ex["type"] in vocab else "other"
             ex["has_text"] = bool(items[ex["i"]].annotation)
             ex["ctl_text"] = bool(CTRL_BYTES.search(((items[ex["i"]].label or "") + (items[ex["i"]].annotation or "")).encode("utf-8", "replace")))
+            if getattr(args, "attribute_extras", False):
+                it = items[ex["i"]]
+                aliases = [it.label, it.rawLabel, it.annotation]
+                if pairs_by_pos and stream_ok:
+                    raw = raw_events[ex["i"]]
+                    aliases.extend(raw[field].decode("utf-16le", "replace")
+                                   for field in ("label_raw", "text_raw"))
+                ex["source_text"] = {text_signature(x) for x in aliases if x}
+
 
     # undated / range / negative clamp / duplicates (source-side facts)
     if expected:
@@ -788,12 +837,17 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
                 if e["key"] is not None:
                     by_text[e["key"]].append(e)
             classes = Counter()
+            unmatched = [g for j, g in enumerate(edf_other) if j not in used]
+            records = []
             for j, g in enumerate(edf_other):
                 if j in used:
                     continue
                 candidates = by_text[g["key"]]
                 if not candidates:
                     classes["no_source_writer_text_match"] += 1
+                    evidence = attribute_unmatched(dict(g, unmatched_peers=unmatched), expected, wall0)
+                    records.append(dict(evidence, tal_sha256=g["key"], onset=g["onset"], duration=g["dur"],
+                                        record=g["record"]))
                     continue
                 signatures = set()
                 for e in candidates:
@@ -809,6 +863,7 @@ def analyze_one(row: dict, args, hasher: Hasher) -> dict:
                 classes[next(iter(signatures)) if len(signatures) == 1 else
                         "ambiguous_source_signature" if signatures else "source_text_only"] += 1
             m["extra_tal_attribution"] = dict(classes)
+            rec["unmatched_tal_evidence"] = records
         am = sorted(abs(d) for d in deltas)
         m["onset_matched"] = len(deltas)
         chk(rec, "events.count_vs_edf", "MISMATCH" if (miss_cls["unexplained_missing"] or extra or miss_cls["undated_not_written"]
