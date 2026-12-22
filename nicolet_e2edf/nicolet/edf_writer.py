@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections.abc import Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
@@ -191,6 +193,20 @@ def _channel_label(name: str, index: int) -> str:
     return cleaned[:16]
 
 
+def edf_labels(names: Sequence[str]) -> list[str]:
+    """Labels exactly as stored (printable ASCII, 16 characters), made unique after shortening."""
+    labels: list[str] = []
+    wanted = [_channel_label(name, idx + 1) for idx, name in enumerate(names)]
+    for idx, label in enumerate(wanted):
+        candidate, suffix = label, 2
+        while candidate in labels or (candidate != label and candidate in wanted):
+            tail = f"_{suffix}"
+            candidate = label[: 16 - len(tail)] + tail
+            suffix += 1
+        labels.append(candidate)
+    return labels
+
+
 def _format_time_keeper_tal(record_start_time: float) -> bytes:
     """Format the time-keeping TAL for a data record.
     
@@ -325,6 +341,19 @@ def _pack_annotations(
     return [b"".join(record) for record in records]
 
 
+@contextmanager
+def _replace_when_complete(path: Path):
+    """Write beside the target and rename at the end, so an interruption leaves no partial EDF."""
+    partial = path.with_name(f".{path.name}.{os.getpid()}.partial")
+    try:
+        with partial.open("wb") as handle:
+            yield handle
+        os.replace(partial, path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
 def write_edf(
     output_path: str | Path,
     data_uV: np.ndarray | Sequence[np.ndarray],
@@ -457,7 +486,7 @@ def write_edf(
     header.extend(_pad(str(total_channels), 4))
 
     # Build signal labels
-    labels = [_channel_label(name, idx + 1) for idx, name in enumerate(ch_names)]
+    labels = edf_labels(ch_names)
     
     # Encode against the exact bounds the EDF reader will parse.
     limits = []
@@ -558,7 +587,7 @@ def write_edf(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     
-    with output_path.open("wb") as handle:
+    with _replace_when_complete(output_path) as handle:
         # Write header
         handle.write(header)
         

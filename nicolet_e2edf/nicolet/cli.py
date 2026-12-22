@@ -5,6 +5,7 @@ import fnmatch
 import hashlib
 import json
 import logging
+import os
 import re
 from fractions import Fraction
 from datetime import datetime, timedelta
@@ -14,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from .data import read_nervus_data
-from .edf_writer import write_edf
+from .edf_writer import edf_labels, write_edf
 from .header import canonical_event_text, normalize_events, read_nervus_header
 from .montage_recovery import (
     DIRECT_ID_NAME_SOURCES,
@@ -812,6 +813,13 @@ def _select_channels(header, *, include_all: bool = False) -> list[int]:
                 ]
                 if channels:
                     return channels
+            elif label_count:
+                logger.warning(
+                    "Channel on/off flags ignored: %d flags for %d channels",
+                    len(header.ChannelInfo), label_count,
+                )
+        if header.Segments and header.Segments[0].chName:
+            return list(range(1, len(header.Segments[0].chName) + 1))
         if header.TSInfo:
             return list(range(1, len(header.TSInfo) + 1))
         if header.Segments and header.Segments[0].chName:
@@ -869,6 +877,40 @@ def _require_constant_rates(header, channels: Iterable[int]) -> None:
             f"Sampling rate changes between segments for {len(changed)} channel(s). "
             "Use --split-by-segment or --resample-to."
         )
+
+
+def _require_constant_identity(header, channels: Iterable[int]) -> None:
+    """Refuse a recording whose channel slots change label or reference between segments.
+
+    One EDF signal carries one label. Whether a relabelled slot is still the same
+    physical stream is not established, so neither label may be applied to both.
+    """
+    segments = header.Segments or []
+
+    def names(segment, zero_based: int) -> tuple[str, str]:
+        return tuple(
+            _clean_channel_label(values[zero_based]).upper() if zero_based < len(values or []) else ""
+            for values in (segment.chName, segment.refName)
+        )
+
+    changed = {
+        ch for ch in channels for seg in segments[1:] if names(seg, ch - 1) != names(segments[0], ch - 1)
+    }
+    if changed:
+        raise RuntimeError(
+            f"Channel label or reference changes between segments for {len(changed)} channel(s)"
+        )
+
+
+def _require_continuous_channels(header, channels: Sequence[int]) -> None:
+    """Refuse to join segments when a channel is absent from one: its later samples would move earlier."""
+    for seg_idx, segment in enumerate(header.Segments or []):
+        counts = [int(segment.sampleCount[ch - 1]) for ch in channels if ch <= len(segment.sampleCount)]
+        absent = sum(count <= 0 for count in counts)
+        if absent and absent < len(counts) and len(header.Segments) > 1:
+            raise RuntimeError(
+                f"Segment {seg_idx + 1} has no samples for {absent} channel(s). Use --split-by-segment."
+            )
 
 
 def _require_scipy_resample():
@@ -1346,10 +1388,7 @@ def _notch_filter(
 
 def _ecg_channel_indices(channel_labels: list[str]) -> list[int]:
     """Return indices of channels identified as ECG/EKG."""
-    return [
-        i for i, label in enumerate(channel_labels)
-        if label.upper().strip() in ("EKG", "ECG")
-    ]
+    return [i for i, label in enumerate(channel_labels) if _categorize_channel(label) == "EKG"]
 
 
 def _apply_ecg_polarity_correction(
@@ -1446,6 +1485,8 @@ def _write_json_sidecar(
     start_time: datetime | None,
     events: Sequence[EventItem] | None,
     nrv_header: NervusHeader,
+    signals: Sequence[dict[str, object]] | None = None,
+    segment_index: int | None = None,
 ) -> None:
     """Write ML-friendly JSON sidecar with recording metadata.
     
@@ -1459,6 +1500,19 @@ def _write_json_sidecar(
     
     # Calculate duration
     duration_seconds = sample_count / sampling_rate if sampling_rate > 0 else None
+    if signals:
+        # The longest channel need not be the first one, whose rate sampling_rate is.
+        duration_seconds = max(s["sample_count"] / s["sampling_rate_hz"] for s in signals)
+    channel_items = _build_channels_list(channel_labels)
+    for item, signal in zip(channel_items, signals or []):
+        item.update(signal)
+    excluded = nrv_header.excludedChannels or []
+    if signals and nrv_header.Segments:
+        exported = {s["source_index"] for s in signals}
+        excluded = [i for i in range(1, len(nrv_header.Segments[0].chName) + 1) if i not in exported]
+
+    def seconds(value) -> float | None:
+        return value if value and np.isfinite(value) else None
     
     # Build channel type counts (flat, for easy filtering)
     type_counts = _count_channels_by_type(channel_labels)
@@ -1481,8 +1535,10 @@ def _write_json_sidecar(
                 if clean_text:
                     annotations.append({
                         "onset_seconds": onset,
-                        "duration_seconds": event.duration if event.duration else None,
+                        "duration_seconds": seconds(event.duration),
                         "text": clean_text,
+                        "type": event_id,
+                        "label": label if label != "-" else None,
                     })
             else:
                 # Skip noisy events: UNKNOWN type with placeholder label "-" or no label
@@ -1493,7 +1549,7 @@ def _write_json_sidecar(
                 # For meaningful system events, don't include user (reduces noise)
                 system_events.append({
                     "onset_seconds": onset,
-                    "duration_seconds": event.duration if event.duration else None,
+                    "duration_seconds": seconds(event.duration),
                     "type": event_id,
                     "label": label if label != "-" else None,
                 })
@@ -1518,12 +1574,13 @@ def _write_json_sidecar(
         "other_channel_count": type_counts.get("Other", 0) + type_counts.get("Reference", 0) + type_counts.get("Stimulus", 0),
         
         # ===== Channels list (for DataFrame: pd.DataFrame(data["channels"])) =====
-        "channels": _build_channels_list(channel_labels),
+        "channels": channel_items,
         
         # ===== Recording metadata =====
         "reference": nrv_header.reference,
         "n_segments": len(nrv_header.Segments) if nrv_header.Segments else 0,
-        "excluded_channels": nrv_header.excludedChannels if nrv_header.excludedChannels else [],
+        "segment_index": segment_index,  # 1-based; None when all segments are in this file
+        "excluded_channels": excluded,
         # ===== Clinical annotations (for NLP/labeling) =====
         "annotations": annotations,
         "annotation_count": len(annotations),
@@ -1534,7 +1591,97 @@ def _write_json_sidecar(
     }
     
     sidecar_path = output_path.with_suffix(".json")
-    sidecar_path.write_text(json.dumps(payload, indent=2))
+    partial_path = sidecar_path.with_name(f".{sidecar_path.name}.{os.getpid()}.partial")
+    try:
+        partial_path.write_text(json.dumps(payload, indent=2, allow_nan=False))
+        os.replace(partial_path, sidecar_path)
+    except BaseException:
+        partial_path.unlink(missing_ok=True)
+        raise
+
+
+def _columns(data: np.ndarray | Sequence[np.ndarray]) -> list[np.ndarray]:
+    return [data[:, i] for i in range(data.shape[1])] if isinstance(data, np.ndarray) else list(data)
+
+
+def _missing_sample_events(
+    data: np.ndarray | Sequence[np.ndarray], rates: Sequence[float], start: datetime | None
+) -> list[EventItem]:
+    """Annotate the times at which stored samples are absent (NaN) in any channel."""
+    spans: list[tuple[float, float]] = []
+    affected = 0
+    for vec, rate in zip(_columns(data), rates):
+        absent = np.flatnonzero(np.isnan(vec))
+        if not absent.size:
+            continue
+        affected += 1
+        breaks = np.flatnonzero(np.diff(absent) > 1)
+        firsts = absent[np.concatenate(([0], breaks + 1))]
+        lasts = absent[np.concatenate((breaks, [absent.size - 1]))]
+        spans += [(first / rate, (last + 1) / rate) for first, last in zip(firsts, lasts)]
+    if not spans or start is None:
+        return []
+    merged: list[list[float]] = []
+    for begin, end in sorted(spans):
+        if merged and begin <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([begin, end])
+    return [
+        EventItem(
+            dateOLE=0.0, dateFraction=0.0, date=start + timedelta(seconds=begin), duration=end - begin,
+            user="", GUID="", IDStr="",
+            label=f"Signal missing in source: up to {affected} of {len(rates)} channels",
+        )
+        for begin, end in merged
+    ]
+
+
+def _write_outputs(
+    output: Path,
+    data: np.ndarray | Sequence[np.ndarray],
+    rates: Sequence[float],
+    labels: list[str],
+    patient_meta: dict[str, str],
+    start: datetime | None,
+    events: Sequence[EventItem],
+    *,
+    header: NervusHeader,
+    source_path: Path,
+    source_channels: Sequence[int],
+    inverted: Sequence[int],
+    json_sidecar: bool,
+    segment_index: int | None = None,
+) -> None:
+    """Write one EDF and, when asked, its sidecar. A failed sidecar leaves no EDF without one."""
+    events = list(events) + _missing_sample_events(data, rates, start)
+    columns = _columns(data)
+    write_edf(
+        output, data, float(rates[0]) if isinstance(data, np.ndarray) else list(rates), labels,
+        patient_meta, recording_start=start, annotations=events,
+    )
+    if not json_sidecar:
+        return
+    signals = [
+        {
+            "sampling_rate_hz": float(rate),
+            "sample_count": int(vec.size),
+            "missing_sample_count": int(np.count_nonzero(np.isnan(vec))),
+            "source_index": int(channel),
+            "polarity_inverted": i in inverted,
+        }
+        for i, (vec, rate, channel) in enumerate(zip(columns, rates, source_channels))
+    ]
+    try:
+        _write_json_sidecar(
+            output, source_path=source_path, sampling_rate=float(rates[0]), channel_labels=labels,
+            sample_count=max(vec.size for vec in columns), start_time=start, events=events,
+            nrv_header=header, signals=signals, segment_index=segment_index,
+        )
+    except BaseException:
+        output.unlink(missing_ok=True)
+        output.with_suffix(".json").unlink(missing_ok=True)
+        raise
 
 
 def _segment_seconds(segment: SegmentInfo) -> float:
@@ -1720,13 +1867,19 @@ def convert_file(
     if status_cb:
         status_cb("read data")
     channel_labels = _channel_labels(nrv_header, channels)
-    ecg_indices = _ecg_channel_indices(channel_labels)
-    recovered_channel_labels = _recover_channel_labels_from_montage(nrv_header, channel_labels)
+    _require_constant_identity(nrv_header, channels)
+    # Final names first: polarity, sidecar and EDF must all refer to the same label.
+    recovered_channel_labels = edf_labels(
+        _recover_channel_labels_from_montage(nrv_header, channel_labels)
+    )
+    ecg_indices = _ecg_channel_indices(recovered_channel_labels)
     mixed_across_channels, mixed_over_time = _sampling_rate_variation(nrv_header, channels)
     if resample_to is not None:
         _require_integer_output_rate(float(resample_to), context="Resample target")
     if resample_to is None and not split_by_segment:
         _require_constant_rates(nrv_header, channels)
+    if not split_by_segment:
+        _require_continuous_channels(nrv_header, channels)
     if resample_to is not None and mixed_over_time:
         logger.warning(
             "Sampling rates vary across segments; resampling is applied per segment."
@@ -1793,28 +1946,12 @@ def convert_file(
             segment_events = list(segment_events) + sleep_events
             if status_cb:
                 status_cb(f"write edf (segment {seg_idx + 1}/{len(segments)})")
-            write_edf(
-                segment_output,
-                seg_data,
-                seg_rates,
-                seg_labels,
-                patient_meta,
-                recording_start=segment_start,
-                annotations=segment_events,
+            _write_outputs(
+                segment_output, seg_data, seg_rates, seg_labels, patient_meta, segment_start,
+                segment_events, header=nrv_header, source_path=input_path,
+                source_channels=[channels[i] for i in present], inverted=seg_ecg,
+                json_sidecar=json_sidecar, segment_index=seg_idx + 1,
             )
-            if json_sidecar:
-                if status_cb:
-                    status_cb(f"write json (segment {seg_idx + 1}/{len(segments)})")
-                _write_json_sidecar(
-                    segment_output,
-                    source_path=input_path,
-                    sampling_rate=seg_rates[0],
-                    channel_labels=seg_labels,
-                    sample_count=max(vec.size for vec in seg_data),
-                    start_time=segment_start,
-                    events=segment_events,
-                    nrv_header=nrv_header,
-                )
         sleep_total = len(_sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime))
         if sleep_written != sleep_total:
             logger.warning(
@@ -1849,15 +1986,8 @@ def convert_file(
                 status_cb("notch filter")
             waveform = _notch_filter(waveform, float(fs), notch)
         waveform = _apply_ecg_polarity_correction(waveform, ecg_indices)
-        adjusted_events = _export_events(nrv_header, vendor_style=vendor_style)
-        if status_cb:
-            status_cb("write edf")
-        write_edf(
-            resolved_output, waveform, fs, recovered_channel_labels, patient_meta,
-            recording_start=nrv_header.startDateTime, annotations=adjusted_events,
-        )
-        edf_fs: float | list[float] = fs
-        edf_sample_count: int = waveform.shape[0]
+        signals: np.ndarray | list[np.ndarray] = waveform
+        rates = [float(fs)] * len(channels)
     elif mixed_across_channels and resample_to is None:
         # Native multi-rate: read each channel at its own sampling frequency and
         # write them to EDF without any upsampling.
@@ -1882,15 +2012,7 @@ def convert_file(
                 for d, r in zip(ch_data_list, ch_rate_list)
             ]
         ch_data_list = _apply_ecg_polarity_correction(ch_data_list, ecg_indices)
-        adjusted_events = _export_events(nrv_header, vendor_style=vendor_style)
-        if status_cb:
-            status_cb("write edf")
-        write_edf(
-            resolved_output, ch_data_list, ch_rate_list, recovered_channel_labels, patient_meta,
-            recording_start=nrv_header.startDateTime, annotations=adjusted_events,
-        )
-        edf_fs = ch_rate_list
-        edf_sample_count = max((len(d) for d in ch_data_list), default=0)
+        signals, rates = ch_data_list, ch_rate_list
     else:
         waveform = read_nervus_data(input_path, nrv_header, channels=channels).T  # samples x channels
 
@@ -1913,29 +2035,16 @@ def convert_file(
             fs = float(resample_to)
 
         waveform = _apply_ecg_polarity_correction(waveform, ecg_indices)
-        adjusted_events = _export_events(nrv_header, vendor_style=vendor_style)
-        if status_cb:
-            status_cb("write edf")
-        write_edf(
-            resolved_output, waveform, fs, recovered_channel_labels, patient_meta,
-            recording_start=nrv_header.startDateTime, annotations=adjusted_events,
-        )
-        edf_fs = fs
-        edf_sample_count = waveform.shape[0]
+        signals, rates = waveform, [float(fs)] * len(channels)
 
-    if json_sidecar:
-        if status_cb:
-            status_cb("write json")
-        _write_json_sidecar(
-            resolved_output,
-            source_path=input_path,
-            sampling_rate=edf_fs if isinstance(edf_fs, float) else edf_fs[0],
-            channel_labels=recovered_channel_labels,
-            sample_count=edf_sample_count,
-            start_time=nrv_header.startDateTime,
-            events=adjusted_events,
-            nrv_header=nrv_header,
-        )
+    if status_cb:
+        status_cb("write edf")
+    _write_outputs(
+        resolved_output, signals, rates, recovered_channel_labels, patient_meta,
+        nrv_header.startDateTime, _export_events(nrv_header, vendor_style=vendor_style),
+        header=nrv_header, source_path=input_path, source_channels=channels,
+        inverted=ecg_indices, json_sidecar=json_sidecar,
+    )
     logger.info(
         "Converted %s → %s (%d channels @ %.2f Hz)",
         input_path.name,

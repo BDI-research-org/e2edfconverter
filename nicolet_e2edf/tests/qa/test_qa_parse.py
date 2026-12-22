@@ -676,14 +676,13 @@ def test_seg01_segment_order_not_validated_pinned():
 
 
 def test_segn2_segments_with_different_channel_counts_crash_not_silent():
-    """TS tables with different channel counts across segments: _build_public_header raises
-    IndexError (not the ValueError it catches). Loud, but an unhelpful crash."""
+    """TS tables with different channel counts across segments: _build_public_header names the segment."""
     def seg(n):
         return SegmentInfo(0.0, T0, 10.0, [f"C{i}" for i in range(n)], ["R"] * n,
                            np.full(n, 256.0), np.ones(n), np.full(n, 2560), np.zeros(n))
     h = NervusHeader(filename=Path("x.e"))
     h.Segments = [seg(3), seg(2)]
-    with pytest.raises(IndexError):
+    with pytest.raises(ValueError, match="Segment 2 has 2 channel slots"):
         hdr._build_public_header(h)
 
 
@@ -981,7 +980,6 @@ def test_dur_edf_duration_is_correct_in_multirate_pinned(tmp_path, patch_cli, mo
     assert e.n_records == 10 and e.record_duration == 1.0
 
 
-@pytest.mark.xfail(strict=True, reason="DUR: sidecar duration = max(samples)/FIRST channel rate (20 s reported for a 10 s recording)")
 def test_dur_sidecar_matches_edf_duration_multirate(tmp_path, patch_cli, monkeypatch):
     e, js = _multirate_run(tmp_path, patch_cli, monkeypatch, (256, 512), (2560, 5120))
     assert js["duration_seconds"] == pytest.approx(e.n_records * e.record_duration)

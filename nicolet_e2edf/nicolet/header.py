@@ -2069,9 +2069,14 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
     nrv_header.targetNumberOfChannels = len(matching_channels)
 
     total_samples = 0
-    for segment in nrv_header.Segments:
+    for seg_idx, segment in enumerate(nrv_header.Segments):
         if segment.sampleCount.size == 0:
             continue
+        if segment.sampleCount.size != match_mask.size:
+            raise ValueError(
+                f"Segment {seg_idx + 1} has {segment.sampleCount.size} channel slots; "
+                f"segment 1 has {match_mask.size}"
+            )
         try:
             total_samples += int(np.max(segment.sampleCount[match_mask]))
         except ValueError:

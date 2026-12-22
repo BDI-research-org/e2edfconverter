@@ -568,9 +568,9 @@ def test_cal01_coalesced_equals_baseline_but_this_is_not_correctness(tmp_path):
 # ---------------------------------------------------------------------------
 # ECG polarity (cli.py:1308-1338): applied exactly as coded, not recorded
 # ---------------------------------------------------------------------------
-def test_ecg_indices_exact_labels_only():
+def test_ecg_indices_follow_the_channel_type():
     labels = ["EKG", "ecg", " Ecg ", "EKG-Ref", "ECG1", "EKG2", "ECG_2", "ekg", "Fp1"]
-    assert cli._ecg_channel_indices(labels) == [0, 1, 2, 7]
+    assert cli._ecg_channel_indices(labels) == [0, 1, 2, 6, 7]  # "_2" is our own duplicate suffix
 
 
 def test_ecg_negation_2d_and_list_exact():
@@ -583,7 +583,7 @@ def test_ecg_negation_2d_and_list_exact():
     assert np.array_equal(out[0], -np.arange(3.0)) and np.array_equal(out[1], lst[1])
 
 
-def test_ecg_pipeline_applied_once_and_not_recorded(tmp_path, monkeypatch):
+def test_ecg_pipeline_applied_once_and_recorded(tmp_path, monkeypatch):
     ek = np.array([10, 20, -30, 40], "<i2")
     ey = np.array([1, 2, 3, 4], "<i2")
     h = ModernBuilder(tmp_path).build([ek, ey], scales=[2.0, 2.0], labels=["EKG", "Fp1"], fs=4.0)
@@ -592,27 +592,8 @@ def test_ecg_pipeline_applied_once_and_not_recorded(tmp_path, monkeypatch):
     s_ekg, s_fp1 = doc.data_signals()
     assert half_lsb_ok(s_ekg, -(ek * 2.0))
     assert half_lsb_ok(s_fp1, ey * 2.0)
-    side = json.loads(out.with_suffix(".json").read_text()) if out.with_suffix(".json").exists() else {}
-    blob = json.dumps(side).lower() + out.read_bytes()[:2048].decode("ascii", "ignore").lower()
-    assert "polarity" not in blob and "invert" not in blob and "negat" not in blob
-
-
-def test_ecg_n1_label_recovered_to_ekg_after_polarity_decision(tmp_path, monkeypatch):
-    """ECG-N1 (inconsistency): polarity indices are computed from the PRE-recovery labels
-    (cli.py:1622 before 1624).  SSE numeric labels '1'..'64' are recovered to ... 'EKG' for
-    channel 64, which is therefore labelled EKG in the EDF but NOT negated, while a file that
-    carries a literal 'EKG' label is negated.  Pinned; polarity truth needs the vendor viewer."""
-    n = 64
-    raws = [np.full(4, 3, "<i2") for _ in range(n)]
-    sse = tmp_path / "SSE" / "Arkiv"
-    sse.mkdir(parents=True)
-    h = ModernBuilder(sse).build(raws, labels=[str(i + 1) for i in range(n)], fs=4.0)
-    out = convert_with(monkeypatch, tmp_path, h)
-    doc = decode(out)
-    labels = [s.label for s in doc.data_signals()]
-    assert labels[-1] == "EKG"
-    assert np.allclose(doc.data_signals()[-1].physical[:4], 3.0, atol=0.01)  # NOT negated
-    assert cli._ecg_channel_indices([str(i + 1) for i in range(n)]) == []
+    side = json.loads(out.with_suffix(".json").read_text())
+    assert [c["polarity_inverted"] for c in side["channels"]] == [True, False]
 
 
 # ---------------------------------------------------------------------------

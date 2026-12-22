@@ -228,26 +228,13 @@ def test_dsp01_trigger_pulse_amplitude_and_ringing_quantified():
     assert np.count_nonzero(np.abs(y) > 1e-3) >= 10  # support spread over many samples
 
 
-def test_dsp01_missing_segment_zero_fill_is_silent(monkeypatch, tmp_path, caplog):
-    """Pins behaviour: a channel with sampleCount 0 in a segment is zero-filled with no
-    warning and no annotation (resample segment-aware branch, cli.py:1136-1138).
-    A channel sitting at DC +100 uV steps to 0 for the whole missing segment."""
-    n1, n2 = 256 * 4, 256 * 4
-    data = {1: tone(n1 + n2, 256.0, 8.0), 2: np.concatenate([np.full(n1, 100.0, np.float32), np.zeros(0, np.float32)])}
-    segs = [
-        {"rates": [256.0, 256.0], "counts": [n1, n1]},
-        {"rates": [128.0, 128.0], "counts": [n2 // 2, 0]},  # rates differ over time -> segment-aware
-    ]
-    data[1] = np.concatenate([tone(n1, 256.0, 8.0), tone(n2 // 2, 128.0, 8.0)])
-    with caplog.at_level(logging.WARNING):
-        out = convert(monkeypatch, tmp_path, segs, data, ["C3", "DC"], resample_to=128.0)
-    doc = decode(out)
-    dc = sig_by_label(doc, "DC").physical
-    half = len(dc) // 2
-    assert np.allclose(dc[: half - 20], 100.0, atol=0.5) or np.allclose(dc[10 : half - 10], 100.0, atol=1.0)
-    assert np.allclose(dc[half + 5 :], 0.0, atol=0.05)           # zero filled
-    assert not [r for r in caplog.records if "missing" in r.getMessage().lower() or "zero" in r.getMessage().lower()]
-    assert doc.annotations == [] or all("missing" not in " ".join(a[2]).lower() for a in doc.annotations)
+def test_dsp01_channel_absent_from_a_segment_is_refused(monkeypatch, tmp_path):
+    n = 256 * 4
+    data = {1: np.concatenate([tone(n, 256.0, 8.0), tone(n // 2, 128.0, 8.0)]), 2: np.full(n, 100.0, np.float32)}
+    segs = [{"rates": [256.0, 256.0], "counts": [n, n]}, {"rates": [128.0, 128.0], "counts": [n // 2, 0]}]
+    with pytest.raises(RuntimeError, match="no samples for 1 channel"):
+        convert(monkeypatch, tmp_path, segs, data, ["C3", "DC"], resample_to=128.0)
+
 
 
 @pytest.mark.xfail(strict=True, reason="DSP-N2: segment-aware resample sizes output from header segment.duration, not sampleCount/rate, silently time-stretching the data")

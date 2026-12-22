@@ -804,7 +804,6 @@ def test_tal_many_events_same_record_fit(tmp_path):
 # JSON side (event half only)
 # ===========================================================================
 
-@pytest.mark.xfail(strict=True, reason="ANN-N2: JSON 'annotations' entry carries only the annotation text; event type and label are dropped when text is present (EDF TAL keeps label)")
 def test_json_annotation_keeps_label(tmp_path):
     h = NervusHeader(filename=tmp_path / "x.e")
     out = tmp_path / "x.edf"

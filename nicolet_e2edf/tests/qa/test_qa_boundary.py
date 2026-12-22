@@ -342,14 +342,13 @@ def test_B_RAW_3_zero_fill_must_not_widen_physical_range(tmp_path, monkeypatch):
         f"bounds {sig.physmin_text}..{sig.physmax_text}: lsb {lsb_of(sig):.5f} vs ideal {ideal:.5f} uV (zero-fill stretched the range)")
 
 
-@xf("B-PAD-1 [EXT #137 x #142; parent RATE-1 x PAD]: a fractional rate rounded UP (99.5 -> 100 samples/record) makes the "
-    "writer ADD samples: 995 real samples become 1000, the last 5 are digital-0 midpoint fabrications, and the timebase is 0.5% off")
 def test_B_PAD_1_rate_rounding_up_fabricates_tail_samples(tmp_path):
     x = np.arange(995, dtype=np.float32)
     out = tmp_path / "r995.edf"
     edf_writer.write_edf(out, [x], [99.5], ["C1"])
-    sig = decode(out).data_signals()[0]
-    assert len(sig.physical) == 995 and sig.spr / 99.5 == pytest.approx(1.0), (
+    doc = decode(out)
+    sig = doc.data_signals()[0]
+    assert len(sig.physical) == 995 and sig.spr / 99.5 == pytest.approx(float(doc.header["record_duration"])), (
         f"declared {sig.spr} samples/s, {len(sig.physical)} samples stored for 995 real; tail {sig.physical[-3:]}")
 
 
@@ -519,14 +518,11 @@ def _seg2_gain(sig):
     return _rms(x[2560 + 320: 2560 + 960]) / (100.0 / math.sqrt(2.0))
 
 
-@xf("B-DSP-4 [EXT #138 x #141; parent RATE-2 x DSP-02]: default path with rates 256 Hz then 128 Hz: the low-pass is designed for the "
-    "FIRST segment's rate and applied to the whole concatenation, so a true 30 Hz tone in the 128 Hz segment (inside a 40 Hz low-pass) "
-    "is attenuated ~70x -- on top of the RATE-2 relabelling")
-def test_B_DSP_4_filter_uses_first_segment_rate_for_later_segments(tmp_path, monkeypatch):
+def test_B_DSP_4_rate_change_is_refused_before_filtering(tmp_path, monkeypatch):
     _p, h = _two_rate_tone_recording(tmp_path)
-    _out, res = run_convert(tmp_path, monkeypatch, h, highcut=40.0)
-    gain = _seg2_gain(decode(res).data_signals()[0])
-    assert gain > 0.9, f"segment-2 30 Hz passband gain {gain:.3f} (expected ~1)"
+    with pytest.raises(RuntimeError, match="Sampling rate changes between segments"):
+        run_convert(tmp_path, monkeypatch, h, highcut=40.0)
+
 
 
 def test_B_DSP_4_reference_per_segment_design_passes():
@@ -579,8 +575,6 @@ def test_B_ECG_1_polarity_negated_exactly_once_on_every_execution_path(tmp_path,
         assert _corr(sigs["EKG"]) < -0.99 and _corr(sigs["Fz"]) > 0.99, f"{path_kind}: {f.name}"
 
 
-@xf("B-ECG-2 [EXT #146; parent ECG-N1 x LABEL]: polarity is decided on the label BEFORE the writer strips non-ASCII: 'EKG<AE>' is not "
-    "recognised (no negation) yet is exported as the label 'EKG' -- an unnegated channel presented as the corrected ECG")
 def test_B_ECG_2_label_ascii_stripped_after_polarity_decision(tmp_path, monkeypatch):
     _p, h = build_modern(tmp_path, [dict(labels=["EKGÆ", "Fz"], dur=4.0)])
     _out, res = run_convert(tmp_path, monkeypatch, h)
@@ -659,9 +653,6 @@ def _strict_json(path):
     return json.loads(Path(path).read_text(), parse_constant=_reject)
 
 
-@xf("B-EVT-2 [NEW; parent EVENT/JSON-02 x ANN]: a raw event duration of NaN/inf (a double read unvalidated from the packet) is written "
-    "to the JSON sidecar as the tokens NaN / Infinity (not valid JSON; strict parsers reject the whole sidecar) while the EDF drops "
-    "NaN and (see B-EVT-1) writes 'inf': the two outputs also disagree")
 @pytest.mark.parametrize("duration", [float("nan"), float("inf")])
 def test_B_EVT_2_json_sidecar_is_strict_json_with_nonfinite_event_duration(tmp_path, monkeypatch, duration):
     events = _packet_events(duration)
@@ -685,12 +676,9 @@ def _nan_dated_stream():
     return bytes(pk) + E.evt_packet(T0.replace(tzinfo=None) + timedelta(seconds=40), label="", text="GOOD")
 
 
-@xf("B-EVT-3 [EXT #150 x #159; parent EVENT x DATE-01]: an event whose date double is NaN becomes 1970-01-01 (header._safe_posix_datetime), "
-    "gets segmentIndex 0, and _adjust_events_for_gaps clamps the negative offset to 0: the corrupt event is exported as a genuine "
-    "annotation at 0.0 s with no log")
 def test_B_EVT_3_corrupt_event_date_must_not_be_exported_at_zero(tmp_path, monkeypatch):
     events = E.read_events_from(_nan_dated_stream(), segments=[seg1hz(0, 100)])
-    assert {e.annotation: e.date.year for e in events} == {"BADDATE": 1970, "GOOD": 2021}
+    assert {e.annotation: e.date and e.date.year for e in events} == {"BADDATE": None, "GOOD": 2021}
     rc, out = run_main_events(monkeypatch, tmp_path, [seg1hz(0, 100)], events)
     tals = user_tals(next(out.glob("*.edf")))
     assert (40.0, ["GOOD"]) in tals  # the valid event is kept (pinned)

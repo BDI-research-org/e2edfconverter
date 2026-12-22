@@ -166,17 +166,15 @@ def close(a, b, atol=0.5):
 # --------------------------------------------------------------------------
 # CH-02: availability / identity changes between segments
 # --------------------------------------------------------------------------
-def test_CH02_pin_samples_follow_slot_index_not_label(tmp_path, monkeypatch):
-    """NOT-A-DEFECT (pin): the data reader maps samples by slot index per segment, so
-    samples are never mis-aligned to a different slot; the only loss is LABEL identity."""
-    segs = [dict(labels=L4), dict(labels=["Fp1", "T3", "Cz", "Pz"])]
-    path, h = build(tmp_path, segs)
+def test_CH02_relabelled_slot_is_refused_in_every_mode(tmp_path, monkeypatch):
+    """Neither label can be given to both segments until the slot is shown to be one stream."""
+    path, h = build(tmp_path, [dict(labels=L4), dict(labels=["Fp1", "T3", "Cz", "Pz"])])
     finish_header(h)
-    out = convert(tmp_path, h, path, monkeypatch)
-    dec = decode_edf(out / "rec.edf")
-    for slot in range(4):
-        expect = np.concatenate([val(0, slot, 40), val(1, slot, 40)])
-        assert close(dec[slot][1], expect), slot
+    for opts in ({}, {"split_by_segment": True}, {"resample_to": 20.0}):
+        with pytest.raises(RuntimeError, match="label or reference changes between segments for 1 channel"):
+            convert(tmp_path, h, path, monkeypatch, **opts)
+    assert not list((tmp_path / "out").glob("*.edf"))
+
 
 
 def _prop_remontage_whole_file_not_silent(tmp_path, monkeypatch, caplog, seg2):
@@ -198,7 +196,6 @@ def _prop_remontage_whole_file_not_silent(tmp_path, monkeypatch, caplog, seg2):
     )
 
 
-@pytest.mark.xfail(strict=True, reason="CH-02: segment-2 label change at a slot is silently exported under segment-1 label (whole file)")
 def test_CH02_label_change_between_segments_whole_file(tmp_path, monkeypatch, caplog):
     _prop_remontage_whole_file_not_silent(tmp_path, monkeypatch, caplog, ["Fp1", "T3", "Cz", "Pz"])
 
@@ -217,26 +214,6 @@ def test_CH02_label_change_split_by_segment(tmp_path, monkeypatch):
     _prop_split_per_segment_labels(tmp_path, monkeypatch)
 
 
-def test_mutation_CH02_split_passes_with_per_segment_labels(tmp_path, monkeypatch):
-    """Reference fix in memory: relabel each per-segment write from that segment's chName."""
-    real = cli.write_edf
-    calls = {"i": 0}
-    holder = {}
-
-    def fixed(out, data, fs, names, meta=None, **kw):
-        names = list(holder["h"].Segments[calls["i"]].chName)
-        calls["i"] += 1
-        return real(out, data, fs, names, meta, **kw)
-
-    monkeypatch.setattr(cli, "write_edf", fixed)
-    path, h = build(tmp_path, [dict(labels=L4), dict(labels=["Fp1", "T3", "Cz", "Pz"])])
-    holder["h"] = h
-    finish_header(h)
-    out = convert(tmp_path, h, path, monkeypatch, split_by_segment=True)
-    assert edf_labels(out / "rec_seg2.edf")[1] == "T3"
-    assert edf_labels(out / "rec_seg1.edf")[1] == "Fz"
-
-
 def test_mutation_CH02_whole_file_passes_with_refusal(tmp_path, monkeypatch, caplog):
     real = cli._select_channels
 
@@ -250,7 +227,6 @@ def test_mutation_CH02_whole_file_passes_with_refusal(tmp_path, monkeypatch, cap
     _prop_remontage_whole_file_not_silent(tmp_path, monkeypatch, caplog, ["Fp1", "T3", "Cz", "Pz"])
 
 
-@pytest.mark.xfail(strict=True, reason="CH-02: reference change between segments is invisible (JSON reference taken from segment 1 only)")
 def test_CH02_reference_change_between_segments(tmp_path, monkeypatch, caplog):
     segs = [dict(labels=L4, refs=["REF"] * 4), dict(labels=L4, refs=["AV"] * 4)]
     path, h = build(tmp_path, segs)
@@ -264,20 +240,12 @@ def test_CH02_reference_change_between_segments(tmp_path, monkeypatch, caplog):
     assert j["reference"] != "common" or any(r.levelno >= logging.WARNING for r in caplog.records)
 
 
-def test_CH02_pin_public_header_rejects_slot_count_change_with_opaque_IndexError(tmp_path):
-    """Characterises the 'channel availability changes within a recording' shape
-    (12 slots in segment 1, only 2 in a later segment; and the reverse).
-
-    Real path: read_nervus_header -> _build_public_header (header.py:2047-2048) indexes
-    the later segment's sampleCount with the FIRST segment's 12-wide mask.  numpy raises
-    IndexError, which is not the ``except ValueError`` handled there, so header read
-    FAILS (no EDF produced; in the index_idx==0 branch the surrounding ``except Exception``
-    swallows it and the user sees 'Unsupported legacy Nicolet file format').  It is a
-    loud failure, not silent corruption -- but accidental (boolean-mask size mismatch)."""
+def test_CH02_public_header_names_the_segment_with_other_slot_count(tmp_path):
     for first, later in (([f"C{i}" for i in range(12)], ["C0", "C1"]), (["C0", "C1"], [f"C{i}" for i in range(12)])):
         _, h = build(tmp_path, [dict(labels=first), dict(labels=later)])
-        with pytest.raises(IndexError, match="boolean index did not match"):
+        with pytest.raises(ValueError, match="Segment 2 has"):
             hdr._build_public_header(h)
+
 
 
 _TMP: list = []
@@ -290,7 +258,6 @@ def _tmp():
     return d
 
 
-@pytest.mark.xfail(strict=True, reason="CH-02/CH-N1: later segment with fewer slots fails with an opaque IndexError instead of a named ValueError / identity-preserving conversion")
 def test_CH02_slot_count_change_error_is_explicit():
     _, h = build(_tmp(), [dict(labels=[f"C{i}" for i in range(12)]), dict(labels=["C0", "C1"])])
     try:
@@ -316,13 +283,11 @@ def test_mutation_CH02_slot_count_error_passes_with_explicit_check():
 
 
 @pytest.mark.parametrize("opts", [dict(), dict(split_by_segment=True), dict(resample_to=20.0)])
-def test_CH02_pin_bypassed_header_shorter_later_segment_crashes_all_paths(tmp_path, monkeypatch, opts):
-    """If the header guard were bypassed, native/split/resample all die with IndexError in
-    data._accumulate_segment_lengths (unguarded sampleCount[slot]); none zero-fills or drops."""
+def test_CH02_bypassed_header_shorter_later_segment_is_refused_on_all_paths(tmp_path, monkeypatch, opts):
     segs = [dict(labels=[f"C{i}" for i in range(12)]), dict(labels=["C0", "C1"])]
     path, h = build(tmp_path, segs)
     finish_header(h)
-    with pytest.raises(IndexError):
+    with pytest.raises(RuntimeError, match="changes between segments"):
         convert(tmp_path, h, path, monkeypatch, **opts)
     assert not list((tmp_path / "out").glob("*.edf"))
 
@@ -368,10 +333,10 @@ def test_mutation_CHN1_passes_when_absent_channel_dropped(tmp_path, monkeypatch)
 
 
 def test_CHN1_pin_whole_file_zero_count_slot_raises(tmp_path, monkeypatch):
-    """Whole-file (non-split) read of the same shape is loud: NotImplementedError."""
+    """Joining would move the channel's later samples to an earlier time."""
     path, h = build(tmp_path, [dict(labels=L4), dict(labels=L4, counts=[40, 40, 40, 0])])
     finish_header(h)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(RuntimeError, match="no samples for 1 channel"):
         convert(tmp_path, h, path, monkeypatch)
 
 
@@ -386,7 +351,6 @@ def test_CH02_pin_bOn_false_is_dropped_and_reported_when_counts_match(tmp_path, 
     assert jload(out / "rec.json")["excluded_channels"] == [3]
 
 
-@pytest.mark.xfail(strict=True, reason="CH-02: ChannelInfo bOn ignored without any warning when len(ChannelInfo) != len(segment-1 labels); disabled slot exported as real data")
 def test_CH02_bOn_ignored_on_count_mismatch_must_warn(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.WARNING)
     path, h = build(tmp_path, [dict(labels=L4), dict(labels=L4)], chinfo([1, 1, 0, 1, 1]))
@@ -406,7 +370,6 @@ def test_CH02_pin_all_channels_off_falls_back_to_exporting_all(tmp_path, monkeyp
     assert jload(out / "rec.json")["excluded_channels"] == []
 
 
-@pytest.mark.xfail(strict=True, reason="CH-N2: _select_channels(include_all) enumerates len(header.TSInfo) (first packet in file order), not segment-1 slots that labels/data/rates use")
 def test_CHN2_select_channels_consistent_with_segment1(tmp_path):
     _, h = build(tmp_path, [dict(labels=L4)])
     h.TSInfo = h.TSInfo[:3]  # first-in-file TS packet narrower than the one chosen for segment 1
@@ -428,7 +391,6 @@ def test_CHAN_pin_native_multirate_samples_correct(tmp_path, monkeypatch):
     assert close(dec[3][1], np.concatenate([val(0, 3, 80), val(1, 3, 80)]))
 
 
-@pytest.mark.xfail(strict=True, reason="CHAN: JSON excluded_channels lists the rate-mismatched slot although cli exports it (native multirate)")
 def test_CHAN_json_excluded_channels_matches_export(tmp_path, monkeypatch):
     path, h = build(tmp_path, MIX)
     finish_header(h)
@@ -439,7 +401,6 @@ def test_CHAN_json_excluded_channels_matches_export(tmp_path, monkeypatch):
     assert 4 not in j["excluded_channels"]  # ... so it must not be reported as excluded
 
 
-@pytest.mark.xfail(strict=True, reason="CHAN: JSON channels[] carry no source slot index/segment mapping (only output index+name)")
 def test_CHAN_json_has_source_slot_mapping(tmp_path, monkeypatch):
     path, h = build(tmp_path, [dict(labels=L4)], chinfo([1, 1, 0, 1]))
     finish_header(h)
@@ -448,7 +409,6 @@ def test_CHAN_json_has_source_slot_mapping(tmp_path, monkeypatch):
     assert [c.get("source_index") for c in chans] == [1, 2, 4]
 
 
-@pytest.mark.xfail(strict=True, reason="CH-N3: native multirate JSON duration/sampling_rate_hz use channel-1 rate with the longest channel's length (16 s vs true 8 s)")
 def test_CHN3_json_duration_native_multirate(tmp_path, monkeypatch):
     path, h = build(tmp_path, MIX)
     finish_header(h)
@@ -502,25 +462,16 @@ UNI = ["Ø1", "Å1"]
 SIXTEEN_DUP = ["ABCDEFGHIJKLMNOP", "ABCDEFGHIJKLMNOP"]
 
 
-@pytest.mark.xfail(strict=True, reason="LABEL: EDF 16-char truncation after uniqueness yields duplicate EDF labels (common long prefix); JSON keeps distinct pre-truncation names")
 def test_LABEL_long_common_prefix_unique_in_edf(tmp_path, monkeypatch):
     _prop_edf_labels_unique(tmp_path, monkeypatch, LONG)
 
 
-@pytest.mark.xfail(strict=True, reason="LABEL: non-ASCII stripping after uniqueness maps distinct labels to the same EDF label")
 def test_LABEL_non_ascii_unique_in_edf(tmp_path, monkeypatch):
     _prop_edf_labels_unique(tmp_path, monkeypatch, UNI)
 
 
-@pytest.mark.xfail(strict=True, reason="LABEL: duplicate 16-char label gets '_2' suffix that truncation then removes -> two identical EDF labels")
 def test_LABEL_sixteen_char_duplicate_suffix_lost(tmp_path, monkeypatch):
     _prop_edf_labels_unique(tmp_path, monkeypatch, SIXTEEN_DUP)
-
-
-def test_LABEL_pin_json_carries_pre_truncation_names(tmp_path, monkeypatch):
-    edf, js = _convert_labels(tmp_path, monkeypatch, LONG)
-    assert js == LONG
-    assert edf == ["LongPrefixChanne"] * 2
 
 
 def _unique_after_truncation(names):
@@ -602,10 +553,10 @@ def test_CH03_pin_conflicting_montage_rows_leave_placeholder():
     assert got == ["1", "FP2", "3"]
 
 
-@pytest.mark.xfail(strict=True, reason="CH-03: recovery maps several placeholder IDs to the same electrode and never re-uniquifies -> duplicate labels")
 def test_CH03_recovery_must_not_create_duplicate_labels():
     got = _recover([_m("derivation_main_table", "1", "Fp1-Ref"), _m("derivation_main_table", "2", "Fp2-Ref"),
                     _m("derivation_main_table", "3", "Fp1-Ref")], ["1", "2", "3", "Fp1"])
+    got = cli.edf_labels(got)  # as convert_file does
     assert len(set(got)) == len(got), got
 
 
@@ -646,14 +597,13 @@ def test_CH03_pin_native_EKG_label_is_polarity_negated(tmp_path, monkeypatch):
     assert close(dec[0][1], val(0, 0, 40))
 
 
-@pytest.mark.xfail(strict=True, reason="CH-N5: ECG polarity indices computed from PRE-recovery labels; SSE-recovered 'EKG' (placeholder 64) is not negated while a natively labelled EKG is")
 def test_CHN5_recovered_EKG_gets_same_polarity_as_native(tmp_path, monkeypatch):
     dec = _sse_run(tmp_path, monkeypatch, [str(i) for i in range(1, 65)])
     assert dec[63][0] == "EKG"
-    assert close(dec[63][1], -val(0, 63, 40))
+    stored = val(0, 63, 40).astype(np.int64).astype(np.int16)  # the fixture value exceeds int16 and wraps
+    assert close(dec[63][1], -stored.astype(float))
 
 
-@pytest.mark.xfail(strict=True, reason="CH-N6: ECG polarity matcher (exact EKG/ECG) disagrees with _categorize_channel (strips _N suffix): disambiguated 'EKG_2' typed EKG but not negated")
 def test_CHN6_polarity_matcher_agrees_with_categorizer():
     labels = ["EKG", "EKG_2", "ECG", "ECG_2"]
     assert all(cli._categorize_channel(l) == "EKG" for l in labels)
