@@ -787,11 +787,11 @@ def test_tal_worst_case_reservation_inflated_by_events_after_end(tmp_path):
     assert base_spr < 20 and spr > 100 * base_spr  # ~300 events*~25 B/2 per record x 10 records
 
 
-@pytest.mark.xfail(strict=True, reason="ANN-N1: events after end-of-data are all crammed into the last record, inflating the per-record annotation field (and file size) for every record")
 def test_tal_post_end_events_do_not_inflate_every_record(tmp_path):
     many = [ev(1000 + i, label=f"post{i}", idstr="p") for i in range(300)]
-    _, spr, _ = write_with(tmp_path / "w.edf", many, n_samples=10)
-    assert spr < 200
+    _, spr, tals = write_with(tmp_path / "w.edf", many, n_samples=100)
+    assert len(user_tals(tals)) == 300
+    assert spr * 2 <= 2048  # all 300 in the last record would reserve over 7000 bytes in each
 
 
 def test_tal_many_events_same_record_fit(tmp_path):

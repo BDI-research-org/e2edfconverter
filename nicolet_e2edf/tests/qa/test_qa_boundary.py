@@ -434,10 +434,6 @@ def test_B_DSP_1_bandpass_stable_up_to_4khz_pinned(fs):
     assert finite and gain == pytest.approx(1.0, abs=0.05)
 
 
-@xf("B-DSP-1 [NEW; parent DSP-02 x PAD #142]: _bandpass_filter designs butter() in transfer-function (b,a) form; a 0.5-70 Hz "
-    "bandpass at >= 5 kHz is numerically unstable (inf/NaN or +-1e7 garbage) while sosfiltfilt with the same clamped cutoffs is exact; "
-    "edf_writer.py:329 then zeroes the non-finite samples, so the failure is silent. Severity depends on whether --lowcut/--highcut "
-    "were ever used for high-rate recordings (historical option inventory)")
 @pytest.mark.parametrize("fs", [5000.0, 8000.0])
 def test_B_DSP_1_bandpass_numerically_unstable_at_high_rate(fs):
     finite, gain = _bandpass_gain(cli._bandpass_filter, fs)
@@ -460,8 +456,6 @@ def _e2e_tone_ok(sig, seconds):
     return bool(np.isfinite(ptp) and 1900.0 <= ptp <= 2100.0), ptp
 
 
-@xf("B-DSP-2 [NEW; parent DSP-02 x PAD #142]: end-to-end (real reader, convert_file --lowcut/--highcut at 5 kHz): the EDF channel is "
-    "unstable-filter garbage or flat zero (non-finite samples zeroed by the writer), with no error or log")
 @pytest.mark.parametrize("seconds", [4.0, 20.0])
 def test_B_DSP_2_highrate_bandpass_end_to_end(tmp_path, monkeypatch, seconds):
     _p, h = _tone_recording(tmp_path, 5000.0, seconds)
@@ -479,8 +473,6 @@ def test_B_DSP_2_reference_sos_end_to_end_passes(tmp_path, monkeypatch):
     assert ok, ptp
 
 
-@xf("B-DSP-3 [EXT #141; parent DSP-02]: garbage cutoffs are clamped into a valid filter instead of rejected: highcut=0 / negative / NaN "
-    "becomes a 0.001*Nyquist low-pass (signal destroyed), lowcut=NaN becomes a 0.001*Nyquist high-pass")
 @pytest.mark.parametrize("lowcut,highcut", [(None, 0.0), (None, -5.0), (None, float("nan")), (float("nan"), None)])
 def test_B_DSP_3_invalid_cutoff_must_be_rejected(lowcut, highcut):
     fs = 256.0
@@ -492,12 +484,12 @@ def test_B_DSP_3_invalid_cutoff_must_be_rejected(lowcut, highcut):
     pytest.fail(f"lowcut={lowcut} highcut={highcut} accepted; output rms {_rms(y[600:1900]):.3g} vs input {_rms(x[600:1900]):.3g}")
 
 
-def test_B_DSP_3_cutoff_ordering_after_clamp_is_loud_pinned():
+def test_B_DSP_3_cutoff_above_nyquist_is_refused_and_short_input_filtered():
     x = np.zeros((2560, 1), np.float32)
-    with pytest.raises(ValueError):  # both edges clamp to 0.999 -> low >= high
+    with pytest.raises(ValueError):
         cli._bandpass_filter(x, 100.0, 50.0, 60.0)
-    with pytest.raises(ValueError):  # filtfilt padlen: input shorter than the filter transient
-        cli._bandpass_filter(np.zeros((5, 1), np.float32), 256.0, 1.0, 40.0)
+    # A segment shorter than the usual edge padding no longer aborts the conversion.
+    assert np.isfinite(cli._bandpass_filter(np.ones((5, 1), np.float32), 256.0, 1.0, 40.0)).all()
 
 
 def _two_rate_tone_recording(tmp_path):
@@ -527,8 +519,6 @@ def test_B_DSP_4_reference_per_segment_design_passes():
     assert _rms(y[320:960, 0]) / (100.0 / math.sqrt(2.0)) > 0.9
 
 
-@xf("B-DSP-5 [EXT #140; parent DSP-01 x RAW-02]: resampling an EMPTY waveform fabricates one zero sample (max(...,1)); "
-    "without --resample-to the same empty input is refused by write_edf, so the option changes the failure into a fake 1-sample record")
 @pytest.mark.parametrize("fn", ["waveform", "vector"])
 def test_B_DSP_5_resample_of_empty_input_must_stay_empty(fn):
     if fn == "waveform":

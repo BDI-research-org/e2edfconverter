@@ -189,7 +189,6 @@ def test_dsp01_reference_decimator_satisfies_trigger_check_mutation_sanity():
     assert _trigger_ok(y, int((x > 2.5).sum()))
 
 
-@pytest.mark.xfail(strict=True, reason="DSP-01: discrete/trigger channels are polyphase-interpolated by --resample-to (values other than {0,5}, pulses smeared/lost)")
 def test_dsp01_trigger_channel_survives_resample(monkeypatch, tmp_path):
     n = 256 * 32
     trig = _trigger_train(n)
@@ -237,7 +236,6 @@ def test_dsp01_channel_absent_from_a_segment_is_refused(monkeypatch, tmp_path):
 
 
 
-@pytest.mark.xfail(strict=True, reason="DSP-N2: segment-aware resample sizes output from header segment.duration, not sampleCount/rate, silently time-stretching the data")
 def test_dspn2_duration_vs_sample_count_mismatch_stretches(monkeypatch, tmp_path):
     """Segment holds 1024 samples @256 Hz = 4.0 s of data, header duration says 4.4 s.
     Correct: 512 samples @128 with the 10 Hz tone intact (frequency preserved)."""
@@ -255,7 +253,6 @@ def test_dspn2_duration_vs_sample_count_mismatch_stretches(monkeypatch, tmp_path
     assert len(y) >= 768 and np.max(np.abs(seg1[40:-40] - ref[40:-40])) < 1.0
 
 
-@pytest.mark.xfail(strict=True, reason="DSP-N3: _segment_target_samples puts all rounding residue into the LAST segment; interior segment boundaries drift (many-segment files)")
 def test_dspn3_segment_boundary_drift_many_segments():
     """30 segments of 1001 samples @200 Hz -> 128 Hz target.  Each true length is 640.64
     samples; rounding 641 per segment then dumping the residue in the last segment makes
@@ -280,7 +277,6 @@ def test_dspn3_reference_largest_remainder_allocation_passes():
     assert max(abs(np.cumsum(per) - np.cumsum(ideal))) <= 0.5 + 1e-9
 
 
-@pytest.mark.xfail(strict=True, reason="DSP-N4: non-segment-aware mixed-rate resample forces every channel to the FIRST channel's target length, stretching a shorter channel instead of zero-padding")
 def test_dspn4_short_channel_is_stretched_to_first_channel_length(monkeypatch, tmp_path):
     n0, n1 = 2560, 1000  # ch1 truncated: 7.8125 s of data at 128 Hz vs 10 s on ch0
     data = {1: tone(n0, 256.0, 10.0), 2: tone(n1, 128.0, 5.0)}
@@ -318,7 +314,6 @@ def test_dsp02_bandpass_in_band_gain_and_zero_phase():
     assert np.max(np.abs(y[1000:-1000] - x[1000:-1000, 0])) < 3.0  # zero phase: no shift
 
 
-@pytest.mark.xfail(strict=True, reason="DSP-02: low cutoff silently clamped to 0.001*Nyquist (0.5 Hz high-pass at 2000 Hz becomes ~1 Hz) with no warning")
 def test_dsp02_highpass_cutoff_clamped_at_high_fs_changes_cutoff():
     fs = 2000.0
     n = int(fs * 40)
@@ -340,7 +335,6 @@ def test_dsp02_highpass_clamp_mutation_reference_sos_passes():
     assert abs(_gain(y / 100.0, fs, 0.5, 20000) - 0.5) < 0.1
 
 
-@pytest.mark.xfail(strict=True, reason="DSP-02: highcut above Nyquist is silently clamped to 0.999*Nyquist; no error or warning reports the transform actually applied")
 def test_dsp02_highcut_above_nyquist_is_reported(caplog):
     x = tone(2048, 128.0, 10.0)[:, None]
     with caplog.at_level(logging.WARNING):
@@ -351,7 +345,6 @@ def test_dsp02_highcut_above_nyquist_is_reported(caplog):
     assert caplog.records
 
 
-@pytest.mark.xfail(strict=True, reason="DSP-02: lowcut=0.0 (meaning no high-pass) is not None, so it silently applies a 0.001*Nyquist high-pass")
 def test_dsp02_lowcut_zero_is_not_a_highpass():
     fs = 256.0
     n = 256 * 60
@@ -360,7 +353,6 @@ def test_dsp02_lowcut_zero_is_not_a_highpass():
     assert abs(float(np.mean(y[2000:-2000])) - 50.0) < 1.0  # observed: DC removed
 
 
-@pytest.mark.xfail(strict=True, reason="DSP-02: notch at/above Nyquist silently skipped (no log, no error); output claims nothing")
 def test_dsp02_notch_above_nyquist_is_reported(caplog):
     x = tone(4096, 100.0, 10.0)[:, None]
     with caplog.at_level(logging.WARNING):
@@ -376,14 +368,6 @@ def test_dsp02_notch_above_nyquist_is_identity_pinned():
     assert cli._notch_filter(x, 100.0, 60.0) is x
 
 
-def test_dsp02_filtfilt_short_input_raises():
-    """Pins ops behaviour: <= 27 samples (4th-order band) raises from scipy; in split mode a
-    tiny segment aborts the whole conversion after earlier segment files were written."""
-    with pytest.raises(ValueError):
-        cli._bandpass_filter(np.ones((20, 1), np.float32), 256.0, 1.0, 40.0)
-
-
-@pytest.mark.xfail(strict=True, reason="DSP-02: filters are applied to every channel including discrete trigger channels (pulses acquire ringing / negative lobes)")
 def test_dsp02_filter_applied_to_trigger_channel(monkeypatch, tmp_path):
     n = 256 * 20
     trig = np.zeros(n, np.float32)
@@ -395,7 +379,6 @@ def test_dsp02_filter_applied_to_trigger_channel(monkeypatch, tmp_path):
     assert set(np.unique(np.round(y, 2))) <= {0.0, 5.0}
 
 
-@pytest.mark.xfail(strict=True, reason="DSP-02: when segments are joined, filtfilt runs across the join, so a step at a segment gap leaks into the neighbouring segment (gaps are not respected)")
 def test_dsp02_filtfilt_mixes_across_segment_gap(monkeypatch, tmp_path):
     n = 256 * 20
     seg1 = np.zeros(n, np.float32)
@@ -440,7 +423,6 @@ def test_dsp02_branch_order_differs_filter_vs_resample(monkeypatch, tmp_path):
     assert abs(ga - gb) > 0.005  # transforms differ (observed ~0.03-0.1); no output metadata says which ran
 
 
-@pytest.mark.xfail(strict=True, reason="DSP-02: applied filters/resampling are not reported anywhere (EDF prefiltering field empty, JSON sidecar has no filter info)")
 def test_dsp02_applied_transforms_reported_in_edf_prefilter(monkeypatch, tmp_path):
     n = 256 * 20
     out = convert(monkeypatch, tmp_path, [{"rates": [256.0], "counts": [n]}], {1: tone(n, 256.0, 10.0)}, ["C3"],

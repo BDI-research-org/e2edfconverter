@@ -939,6 +939,21 @@ def _trim_or_pad(data: np.ndarray, target_len: int, *, axis: int = 0) -> np.ndar
     return np.pad(data, pad_width, mode="constant")
 
 
+def _resample_discrete(samples: np.ndarray, target_len: int) -> np.ndarray:
+    """Resample a trigger channel without inventing levels: keep the largest value in each new sample."""
+    if target_len <= 0 or not len(samples):
+        return np.empty(0, dtype=np.float32)
+    starts = np.arange(target_len) * len(samples) // target_len
+    high = np.maximum.reduceat(samples, starts)
+    low = np.minimum.reduceat(samples, starts)
+    return np.where(np.abs(low) > np.abs(high), low, high).astype(np.float32)
+
+
+def _refuse_missing(samples: np.ndarray) -> None:
+    if np.isnan(samples).any():
+        raise RuntimeError("Source samples are missing; resampling would smear the gap into the signal")
+
+
 def _resample_waveform(waveform: np.ndarray, original_fs: float, target_fs: float) -> np.ndarray:
     if target_fs <= 0:
         raise ValueError("Resample rate must be positive")
@@ -947,9 +962,10 @@ def _resample_waveform(waveform: np.ndarray, original_fs: float, target_fs: floa
 
     n_samples, n_channels = waveform.shape
     duration_seconds = n_samples / float(original_fs)
-    target_samples = max(int(round(duration_seconds * target_fs)), 1)
     if waveform.size == 0:
-        return np.zeros((target_samples, n_channels), dtype=waveform.dtype)
+        return np.zeros((0, n_channels), dtype=waveform.dtype)
+    _refuse_missing(waveform)
+    target_samples = max(int(round(duration_seconds * target_fs)), 1)
     if n_samples == 1:
         return np.repeat(waveform, target_samples, axis=0).astype(waveform.dtype, copy=False)
 
@@ -972,13 +988,14 @@ def _resample_vector(
         raise ValueError("Original sampling rate must be positive")
     if target_samples is None:
         duration_seconds = len(samples) / float(original_fs) if original_fs else 0.0
-        target_samples = max(int(round(duration_seconds * target_fs)), 1)
+        target_samples = max(int(round(duration_seconds * target_fs)), 1) if len(samples) else 0
     if target_samples <= 0:
         return np.empty(0, dtype=np.float32)
     if np.isclose(original_fs, target_fs) and target_samples == len(samples):
         return samples.astype(np.float32, copy=False)
     if len(samples) == 0:
-        return np.zeros(target_samples, dtype=np.float32)
+        return np.full(target_samples, np.nan, dtype=np.float32)
+    _refuse_missing(samples)
     if len(samples) == 1:
         return np.full(target_samples, float(samples[0]), dtype=np.float32)
     resample_poly = _require_scipy_resample()
@@ -989,15 +1006,9 @@ def _resample_vector(
 
 
 def _segment_target_samples(header, target_fs: float) -> list[int]:
-    durations = [float(seg.duration) for seg in header.Segments] if header.Segments else []
-    if not durations:
-        return []
-    total_duration = sum(durations)
-    total_target = max(int(round(total_duration * target_fs)), 1)
-    per_segment = [max(int(round(duration * target_fs)), 0) for duration in durations]
-    if per_segment:
-        per_segment[-1] = max(total_target - sum(per_segment[:-1]), 0)
-    return per_segment
+    """Split the target length so that every segment boundary is within half a sample of its true time."""
+    ends = np.cumsum([_segment_seconds(seg) for seg in header.Segments or []])
+    return np.diff(np.rint(ends * target_fs).astype(int), prepend=0).tolist()
 
 
 def _segment_sample_window(header, channel_zero_based: int, seg_idx: int) -> tuple[int, int] | None:
@@ -1200,6 +1211,7 @@ def _resample_channel_segments(
     channel: int,
     target_fs: float,
     target_segments: list[int],
+    discrete: bool = False,
 ) -> np.ndarray:
     channel_zb = channel - 1
     samples_out: list[np.ndarray] = []
@@ -1210,7 +1222,7 @@ def _resample_channel_segments(
             seg_samples = int(segment.sampleCount[channel_zb])
         target_len = target_segments[seg_idx] if seg_idx < len(target_segments) else 0
         if seg_samples <= 0 or target_len <= 0:
-            samples_out.append(np.zeros(target_len, dtype=np.float32))
+            samples_out.append(np.full(target_len, np.nan, dtype=np.float32))
             offset += max(seg_samples, 0)
             continue
         beg = offset + 1
@@ -1223,7 +1235,9 @@ def _resample_channel_segments(
         if rate is None or rate <= 0:
             rate = float(header.targetSamplingRate or 0.0)
         if rate <= 0:
-            samples_out.append(np.zeros(target_len, dtype=np.float32))
+            raise RuntimeError(f"Unable to determine sampling rate for channel {channel}")
+        if discrete:
+            samples_out.append(_resample_discrete(samples, target_len))
         else:
             samples_out.append(_resample_vector(samples, rate, target_fs, target_len))
         offset += seg_samples
@@ -1238,10 +1252,10 @@ def _read_and_resample_mixed(
     channels: list[int],
     target_fs: float,
     segment_aware: bool,
+    discrete: Sequence[int] = (),
 ) -> np.ndarray:
-    waveform = None
+    columns: list[np.ndarray] = []
     target_segments = _segment_target_samples(header, target_fs) if segment_aware else []
-    total_target = sum(target_segments) if target_segments else None
     for idx, ch in enumerate(channels):
         rate, varied = _channel_rate_and_variation(header, ch - 1)
         if rate is None or rate <= 0:
@@ -1253,23 +1267,21 @@ def _read_and_resample_mixed(
                 rate,
             )
         if segment_aware and target_segments:
-            resampled = _resample_channel_segments(
-                input_path, header, ch, target_fs, target_segments
-            )
-            target_samples = resampled.size
+            columns.append(_resample_channel_segments(
+                input_path, header, ch, target_fs, target_segments, idx in discrete
+            ))
+            continue
+        data = read_nervus_data(input_path, header, channels=[ch])
+        samples = data[0] if data.size else np.zeros(0, dtype=np.float32)
+        if idx in discrete:
+            target_samples = int(round(len(samples) / rate * target_fs))
+            columns.append(_resample_discrete(samples, target_samples))
         else:
-            data = read_nervus_data(input_path, header, channels=[ch])
-            samples = data[0] if data.size else np.zeros(0, dtype=np.float32)
-            if total_target is None:
-                duration = len(samples) / float(rate) if rate else 0.0
-                total_target = max(int(round(duration * target_fs)), 1)
-            target_samples = total_target
-            resampled = _resample_vector(samples, rate, target_fs, target_samples)
-        if waveform is None:
-            waveform = np.zeros((target_samples, len(channels)), dtype=np.float32)
-        waveform[: resampled.size, idx] = resampled
-    if waveform is None:
-        return np.zeros((0, 0), dtype=np.float32)
+            columns.append(_resample_vector(samples, rate, target_fs))
+    # A channel that ends early stays missing afterwards; it is not stretched to fit.
+    waveform = np.full((max(map(len, columns), default=0), len(columns)), np.nan, dtype=np.float32)
+    for idx, column in enumerate(columns):
+        waveform[: len(column), idx] = column
     return waveform
 
 
@@ -1296,7 +1308,7 @@ def _bandpass_filter(
         return waveform
     
     try:
-        from scipy.signal import butter, filtfilt
+        from scipy.signal import butter, sosfiltfilt
     except ImportError as exc:
         raise RuntimeError(
             "Filtering requires scipy. Install it with: uv pip install -p .venv scipy"
@@ -1304,36 +1316,32 @@ def _bandpass_filter(
     
     nyquist = fs / 2.0
     order = 4  # Standard order for EEG filtering
-    
-    # Determine filter type and normalized frequencies
+    for name, cutoff in (("lowcut", lowcut), ("highcut", highcut)):
+        if cutoff is not None and not (np.isfinite(cutoff) and cutoff >= 0):
+            raise ValueError(f"{name} must be a positive frequency, got {cutoff}")
+    if highcut == 0:
+        raise ValueError("highcut must be above 0 Hz")
+    if lowcut is not None and highcut is not None and lowcut >= highcut:
+        raise ValueError(f"lowcut ({lowcut} Hz) must be less than highcut ({highcut} Hz)")
+    if lowcut is not None and lowcut >= nyquist:
+        raise ValueError(f"lowcut ({lowcut} Hz) is not below the Nyquist frequency ({nyquist} Hz)")
+    lowcut = lowcut or None
+    if highcut is not None and highcut >= nyquist:
+        logger.warning("No low-pass applied: %g Hz is not below the Nyquist frequency (%g Hz)", highcut, nyquist)
+        highcut = None
+    if lowcut is None and highcut is None:
+        return waveform
+
+    # Second-order sections stay stable where a (b, a) design at a low cutoff/rate ratio does not.
     if lowcut is not None and highcut is not None:
-        # Bandpass filter
-        low = lowcut / nyquist
-        high = highcut / nyquist
-        # Clamp to valid range (0, 1)
-        low = max(0.001, min(low, 0.999))
-        high = max(0.001, min(high, 0.999))
-        if low >= high:
-            raise ValueError(f"lowcut ({lowcut} Hz) must be less than highcut ({highcut} Hz)")
-        b, a = butter(order, [low, high], btype="band")
+        sos = butter(order, [lowcut, highcut], btype="band", fs=fs, output="sos")
     elif lowcut is not None:
-        # High-pass filter only
-        low = lowcut / nyquist
-        low = max(0.001, min(low, 0.999))
-        b, a = butter(order, low, btype="high")
+        sos = butter(order, lowcut, btype="high", fs=fs, output="sos")
     else:
-        # Low-pass filter only (highcut is not None)
-        high = highcut / nyquist
-        high = max(0.001, min(high, 0.999))
-        b, a = butter(order, high, btype="low")
-    
-    # Apply zero-phase filtering to each channel
-    _, n_channels = waveform.shape
-    filtered = np.zeros_like(waveform)
-    for idx in range(n_channels):
-        filtered[:, idx] = filtfilt(b, a, waveform[:, idx])
-    
-    return filtered
+        sos = butter(order, highcut, btype="low", fs=fs, output="sos")
+
+    padlen = min(3 * (2 * len(sos) + 1), waveform.shape[0] - 1)
+    return sosfiltfilt(sos, waveform, axis=0, padlen=padlen).astype(waveform.dtype)
 
 
 def _notch_filter(
@@ -1367,7 +1375,7 @@ def _notch_filter(
     # Design notch filter
     w0 = notch_freq / (fs / 2.0)  # Normalized frequency
     if w0 >= 1.0:
-        # Notch frequency is at or above Nyquist - skip
+        logger.warning("No notch applied: %g Hz is not below the Nyquist frequency (%g Hz)", notch_freq, fs / 2)
         return waveform
     
     b, a = iirnotch(w0, quality_factor)
@@ -1376,9 +1384,54 @@ def _notch_filter(
     _, n_channels = waveform.shape
     filtered = np.zeros_like(waveform)
     for idx in range(n_channels):
-        filtered[:, idx] = filtfilt(b, a, waveform[:, idx])
+        filtered[:, idx] = filtfilt(b, a, waveform[:, idx], padlen=min(9, waveform.shape[0] - 1))
     
     return filtered
+
+
+def _filter_signals(
+    data: np.ndarray | Sequence[np.ndarray],
+    rates: Sequence[float],
+    labels: Sequence[str],
+    join_seconds: Sequence[float],
+    lowcut: float | None,
+    highcut: float | None,
+    notch: float | None,
+) -> np.ndarray | list[np.ndarray]:
+    """Filter each continuous stretch of each channel. Trigger channels are left alone.
+
+    A segment join or missing samples end a stretch, so no filter mixes signal across them.
+    """
+    if lowcut is None and highcut is None and not notch:
+        return data
+    result = data.copy() if isinstance(data, np.ndarray) else [np.array(vec) for vec in data]
+    for vec, rate, label in zip(_columns(result), rates, labels):
+        if _categorize_channel(label) == "Stimulus" or not vec.size:
+            continue
+        missing = np.isnan(vec)
+        edges = {0, vec.size, *(int(round(t * rate)) for t in join_seconds)}
+        edges.update((np.flatnonzero(np.diff(missing)) + 1).tolist())
+        bounds = sorted(edge for edge in edges if edge <= vec.size)
+        for begin, end in zip(bounds, bounds[1:]):
+            if missing[begin]:
+                continue
+            part = _bandpass_filter(vec[begin:end].reshape(-1, 1), rate, lowcut, highcut)
+            vec[begin:end] = _notch_filter(part, rate, notch)[:, 0]
+    return result
+
+
+def _prefilter_text(
+    label: str, source_rate: float, rate: float,
+    lowcut: float | None, highcut: float | None, notch: float | None,
+) -> str:
+    """Describe the processing this conversion applied, for the EDF prefiltering field."""
+    parts = [f"RS:{source_rate:g}->{rate:g}Hz"] if source_rate != rate else []
+    if _categorize_channel(label) != "Stimulus":
+        nyquist = rate / 2
+        parts += [f"HP:{lowcut:g}Hz"] if lowcut else []
+        parts += [f"LP:{highcut:g}Hz"] if highcut and highcut < nyquist else []
+        parts += [f"N:{notch:g}Hz"] if notch and notch < nyquist else []
+    return " ".join(parts)
 
 
 def _ecg_channel_indices(channel_labels: list[str]) -> list[int]:
@@ -1646,6 +1699,7 @@ def _write_outputs(
     source_channels: Sequence[int],
     inverted: Sequence[int],
     json_sidecar: bool,
+    prefilter: Sequence[str] = (),
     segment_index: int | None = None,
 ) -> None:
     """Write one EDF and, when asked, its sidecar. A failed sidecar leaves no EDF without one."""
@@ -1654,6 +1708,7 @@ def _write_outputs(
     write_edf(
         output, data, float(rates[0]) if isinstance(data, np.ndarray) else list(rates), labels,
         patient_meta, recording_start=start, annotations=events,
+        **({"prefilter": prefilter} if any(prefilter) else {}),
     )
     if not json_sidecar:
         return
@@ -1664,6 +1719,7 @@ def _write_outputs(
             "missing_sample_count": int(np.count_nonzero(np.isnan(vec))),
             "source_index": int(channel),
             "polarity_inverted": i in inverted,
+            "processing": prefilter[i] if prefilter else "",
         }
         for i, (vec, rate, channel) in enumerate(zip(columns, rates, source_channels))
     ]
@@ -1681,7 +1737,7 @@ def _write_outputs(
 
 def _segment_seconds(segment: SegmentInfo) -> float:
     """Length of a segment as written: its longest channel, or the stored duration without counts."""
-    counts, rates = segment.sampleCount, segment.samplingRate
+    counts, rates = getattr(segment, "sampleCount", None), getattr(segment, "samplingRate", None)
     if counts is None or rates is None or not np.size(counts) or np.size(counts) != np.size(rates):
         return float(segment.duration)
     counts, rates = np.asarray(counts, dtype=float), np.asarray(rates, dtype=float)
@@ -1900,31 +1956,20 @@ def convert_file(
                     seg_idx + 1, len(seg_data) - len(present),
                 )
             seg_data = [seg_data[i] for i in present]
-            seg_rates = [seg_rates[i] for i in present]
+            seg_rates = native_rates = [seg_rates[i] for i in present]
             seg_labels = [recovered_channel_labels[i] for i in present]
             seg_ecg = [k for k, i in enumerate(present) if i in ecg_indices]
             if resample_to is not None:
                 if status_cb:
                     status_cb(f"resample (segment {seg_idx + 1}/{len(segments)})")
                 seg_data = [
-                    _resample_vector(vec, rate, float(resample_to)) if vec.size else vec
-                    for vec, rate in zip(seg_data, seg_rates)
+                    _resample_discrete(vec, int(round(len(vec) / rate * resample_to)))
+                    if _categorize_channel(label) == "Stimulus"
+                    else _resample_vector(vec, rate, float(resample_to))
+                    for vec, rate, label in zip(seg_data, seg_rates, seg_labels)
                 ]
                 seg_rates = [float(resample_to)] * len(seg_data)
-            if lowcut is not None or highcut is not None:
-                if status_cb:
-                    status_cb(f"bandpass filter (segment {seg_idx + 1}/{len(segments)})")
-                seg_data = [
-                    _bandpass_filter(vec.reshape(-1, 1), rate, lowcut, highcut)[:, 0] if vec.size else vec
-                    for vec, rate in zip(seg_data, seg_rates)
-                ]
-            if notch is not None and notch > 0:
-                if status_cb:
-                    status_cb(f"notch filter (segment {seg_idx + 1}/{len(segments)})")
-                seg_data = [
-                    _notch_filter(vec.reshape(-1, 1), rate, notch)[:, 0] if vec.size else vec
-                    for vec, rate in zip(seg_data, seg_rates)
-                ]
+            seg_data = _filter_signals(seg_data, seg_rates, seg_labels, [], lowcut, highcut, notch)
             seg_data = _apply_ecg_polarity_correction(seg_data, seg_ecg)
 
             segment_events = _segment_events(nrv_header.Events, segment, seg_idx)
@@ -1946,6 +1991,10 @@ def convert_file(
                 segment_events, header=nrv_header, source_path=input_path,
                 source_channels=[channels[i] for i in present], inverted=seg_ecg,
                 json_sidecar=json_sidecar, segment_index=seg_idx + 1,
+                prefilter=[
+                    _prefilter_text(label, native, rate, lowcut, highcut, notch)
+                    for label, native, rate in zip(seg_labels, native_rates, seg_rates)
+                ],
             )
         sleep_total = len(_sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime))
         if sleep_written != sleep_total:
@@ -1961,76 +2010,41 @@ def convert_file(
         )
         return _segment_output_path(resolved_output, 0, len(segments))
 
+    stimulus = [i for i, label in enumerate(recovered_channel_labels) if _categorize_channel(label) == "Stimulus"]
+    joins = np.cumsum([_segment_seconds(seg) for seg in segments[:-1]]).tolist()
+    native_rates = [_channel_rate_and_variation(nrv_header, ch - 1)[0] or fs for ch in channels]
+    signals: np.ndarray | list[np.ndarray]
     if resample_to is not None and (mixed_across_channels or mixed_over_time):
         if status_cb:
             status_cb("resample")
-        waveform = _read_and_resample_mixed(
-            input_path,
-            nrv_header,
-            channels,
-            float(resample_to),
-            segment_aware=mixed_over_time,
+        signals = _read_and_resample_mixed(
+            input_path, nrv_header, channels, float(resample_to),
+            segment_aware=mixed_over_time, discrete=stimulus,
         )
         fs = float(resample_to)
-        if lowcut is not None or highcut is not None:
-            if status_cb:
-                status_cb("bandpass filter")
-            waveform = _bandpass_filter(waveform, float(fs), lowcut, highcut)
-        if notch is not None and notch > 0:
-            if status_cb:
-                status_cb("notch filter")
-            waveform = _notch_filter(waveform, float(fs), notch)
-        waveform = _apply_ecg_polarity_correction(waveform, ecg_indices)
-        signals: np.ndarray | list[np.ndarray] = waveform
-        rates = [float(fs)] * len(channels)
-    elif mixed_across_channels and resample_to is None:
-        # Native multi-rate: read each channel at its own sampling frequency and
-        # write them to EDF without any upsampling.
+        rates = [fs] * len(channels)
+        signals = _filter_signals(signals, rates, recovered_channel_labels, joins, lowcut, highcut, notch)
+    elif mixed_across_channels:
+        # Native multi-rate: each channel keeps its own sampling frequency.
         if status_cb:
             status_cb("read data (multi-rate)")
-        ch_data_list, ch_rate_list = _read_channels_native_multirate(
-            input_path, nrv_header, channels
-        )
-        # Apply optional filters per channel at its native rate
-        if lowcut is not None or highcut is not None:
-            if status_cb:
-                status_cb("bandpass filter")
-            ch_data_list = [
-                _bandpass_filter(d.reshape(-1, 1), r, lowcut, highcut)[:, 0]
-                for d, r in zip(ch_data_list, ch_rate_list)
-            ]
-        if notch is not None and notch > 0:
-            if status_cb:
-                status_cb("notch filter")
-            ch_data_list = [
-                _notch_filter(d.reshape(-1, 1), r, notch)[:, 0]
-                for d, r in zip(ch_data_list, ch_rate_list)
-            ]
-        ch_data_list = _apply_ecg_polarity_correction(ch_data_list, ecg_indices)
-        signals, rates = ch_data_list, ch_rate_list
+        signals, rates = _read_channels_native_multirate(input_path, nrv_header, channels)
+        signals = _filter_signals(signals, rates, recovered_channel_labels, joins, lowcut, highcut, notch)
     else:
-        waveform = read_nervus_data(input_path, nrv_header, channels=channels).T  # samples x channels
-
-        # Apply optional bandpass/highpass/lowpass filter
-        if lowcut is not None or highcut is not None:
-            if status_cb:
-                status_cb("bandpass filter")
-            waveform = _bandpass_filter(waveform, float(fs), lowcut, highcut)
-
-        # Apply optional notch filter (powerline removal)
-        if notch is not None and notch > 0:
-            if status_cb:
-                status_cb("notch filter")
-            waveform = _notch_filter(waveform, float(fs), notch)
-
+        signals = read_nervus_data(input_path, nrv_header, channels=channels).T  # samples x channels
+        rates = [float(fs)] * len(channels)
+        signals = _filter_signals(signals, rates, recovered_channel_labels, joins, lowcut, highcut, notch)
         if resample_to is not None:
             if status_cb:
                 status_cb("resample")
-            waveform = _resample_waveform(waveform, float(fs), float(resample_to))
+            source = signals
+            signals = _resample_waveform(source, float(fs), float(resample_to))
+            if signals is not source:
+                for i in stimulus:
+                    signals[:, i] = _resample_discrete(source[:, i], signals.shape[0])
             fs = float(resample_to)
-
-        waveform = _apply_ecg_polarity_correction(waveform, ecg_indices)
-        signals, rates = waveform, [float(fs)] * len(channels)
+            rates = [fs] * len(channels)
+    signals = _apply_ecg_polarity_correction(signals, ecg_indices)
 
     if status_cb:
         status_cb("write edf")
@@ -2039,6 +2053,10 @@ def convert_file(
         nrv_header.startDateTime, _export_events(nrv_header, vendor_style=vendor_style),
         header=nrv_header, source_path=input_path, source_channels=channels,
         inverted=ecg_indices, json_sidecar=json_sidecar,
+        prefilter=[
+            _prefilter_text(label, native, rate, lowcut, highcut, notch)
+            for label, native, rate in zip(recovered_channel_labels, native_rates, rates)
+        ],
     )
     logger.info(
         "Converted %s → %s (%d channels @ %.2f Hz)",

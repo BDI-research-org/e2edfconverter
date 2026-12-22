@@ -382,6 +382,7 @@ def write_edf(
     patient_meta: dict[str, str] | None = None,
     recording_start: datetime | None = None,
     annotations: Sequence[EventItem] | None = None,
+    prefilter: Sequence[str] | None = None,
 ) -> Path:
     """Write an EDF+ compatible file from microvolt data.
 
@@ -572,7 +573,7 @@ def write_edf(
         # Digital maximum (8 bytes each)
         (digital_max, lambda value: _pad(str(int(value)), 8)),
         # Prefiltering info (80 bytes each) - empty per EDF spec (can be filled if known)
-        (["" for _ in range(total_channels)], lambda text: _pad(text, 80)),
+        ([*(prefilter or [""] * n_channels), ""][:total_channels], lambda text: _pad(text, 80)),
         # Number of samples per data record (8 bytes each)
         (samples_per_record_array, lambda value: _pad(str(int(value)), 8)),
         # Reserved (32 bytes each) - must be empty
