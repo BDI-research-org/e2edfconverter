@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import struct
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
+import numpy as np
 import pytest
 
 from nicolet_e2edf.nicolet import header as hdr
-from nicolet_e2edf.nicolet.types import MainIndexEntry, StaticPacket
+from nicolet_e2edf.nicolet.types import MainIndexEntry, SegmentInfo, StaticPacket
 
 TS_GUID = "{A271CCCB-515D-4590-B6A1-DC170C8D6EE2}"
 DERIVATION_GUID = "{8A19AA48-BEA0-40D5-B89F-667FC578D635}"
@@ -288,3 +290,30 @@ def test_fixed_qi_layout_rejects_bad_guid_or_range(guid, offset):
     c.place(TS_SECTION, payload)
     with pytest.raises(ValueError, match="no unique supported entry layout"):
         hdr._read_dynamic_packets(BytesIO(c.image), statics(), c.index, fixed_qi_file_size=len(c.image))
+
+
+@pytest.mark.parametrize("changed", ["label", "activeSensor", "refSensor", None])
+def test_changed_sensor_table_keeps_metadata_readable_but_is_not_converted(tmp_path, monkeypatch, changed):
+    """The second slot is switched off, so only the table comparison can see its change."""
+    from nicolet_e2edf.nicolet import cli
+    from nicolet_e2edf.nicolet.types import NervusHeader
+
+    first = hdr._parse_tsinfo_entries(ts_packet(["Fp1", "Fp2"]), 752, 760)
+    assert [e.label for e in first] == ["Fp1", "Fp2"]
+    second = [first[0], replace(first[1], **{changed: "X"})] if changed else list(first)
+    segments = [SegmentInfo(
+        dateOLE=0.0, date=datetime(2020, 1, 1) + timedelta(seconds=t), duration=1.0,
+        chName=["Fp1", "Fp2"], refName=["REF"] * 2, samplingRate=np.array([4.0, 4.0]), scale=np.ones(2),
+        sampleCount=np.array([4, 4]), eegOffset=np.zeros(2)) for t in (0, 1)]
+    header = NervusHeader(filename=tmp_path / "x.e", Segments=segments, TSInfoBySegment=[first, second],
+                          ChannelInfo=[{"bOn": True}, {"bOn": False}])
+    public = hdr._build_public_header(header)
+    assert public["Fs"] == 4.0
+    monkeypatch.setattr(cli, "read_nervus_header", lambda *_, **__: (public, header))
+    monkeypatch.setattr(cli, "read_nervus_data", lambda p, h, channels=None, **_: np.zeros((len(channels), 8), np.float32))
+    if changed:
+        with pytest.raises(RuntimeError, match="Channel table lists other"):
+            cli.convert_file(tmp_path / "x.e", tmp_path, [])
+        assert not list(tmp_path.glob("*.edf"))
+    else:
+        assert cli.convert_file(tmp_path / "x.e", tmp_path, []).exists()

@@ -2131,8 +2131,8 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
             "filename": str(nrv_header.filename),
         }
 
-    # A label or reference change between segments is refused at conversion, not here, so that
-    # the metadata of such a recording stays readable.
+    # A change of label, sensor or reference between segments is refused at conversion, not here, so
+    # that the metadata of such a recording stays readable.
     for segment in nrv_header.Segments:
         width = len(segment.chName)
         if any(values.shape != (width,) for values in
@@ -2140,14 +2140,6 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
             raise ValueError("Segment sample geometry and calibration do not share channel slots")
         if segment.eegOffset is not None and segment.eegOffset.shape != (width,):
             raise ValueError("Segment offsets do not share channel slots")
-
-    ts_tables = nrv_header.TSInfoBySegment
-    if ts_tables and any(
-        [(e.label, e.activeSensor, e.refSensor) for e in table]
-        != [(e.label, e.activeSensor, e.refSensor) for e in ts_tables[0]]
-        for table in ts_tables[1:]
-    ):
-        raise ValueError("Segment TSInfo sensor identities change across waveform slots")
 
     if not width:
         raise ValueError("Segments have no channel table")
