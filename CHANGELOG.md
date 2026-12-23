@@ -4,7 +4,7 @@
 
 -
 
-## 0.4.3rc1+bdi.1 (candidate, not approved for production)
+## 0.4.3rc2+bdi.1 (candidate, not approved for production)
 
 Built directly on `0.4.2+bdi.1`. Defect numbers refer to the converter QMS register in bdi-pipeline. A synthetic set of
 120 recordings that no defect touches (integer rates, contiguous segments, exactly representable ranges, in-range
@@ -25,19 +25,28 @@ Changes to signal values, timing or channel identity:
 Changes to annotations:
 
 - Hypnogram stages use the nominal epoch grid (HYPNO-1). Multi-section and non-30 s hypnograms are read (HYPNO-03).
+- Hypnogram stages follow the recording clock across removed gaps, as events do (HYPNO-2). An epoch cut by a gap keeps
+  its recorded part as duration; an epoch wholly inside a gap is left out and counted in a warning.
 - Events follow recorded samples across removed gaps, keep their distance before the first sample, and are not merged
   when their text or duration differs. Each removed gap is annotated (EVENT, TIME).
 - Control characters, invalid durations and invalid dates no longer corrupt or misplace annotations (ANN, DATE-01).
 
 Changes to operation and metadata:
 
-- Any failed file gives a non-zero exit code. EDF and JSON are replaced only when complete.
+- Any failed file gives a non-zero exit code.
+- Existing output is replaced only with `--overwrite`; otherwise that recording is a failure and the rest of the batch
+  continues (DISC-01, OPS). EDF and JSON are complete before either is replaced, so a failed run keeps the earlier pair.
 - Labels are unique as stored. The sidecar has per-channel rate, counts, source slot, polarity and processing.
 - Filters and resampling, when requested, are stable, segment-aware and recorded (DSP).
 
-Known limitations, unchanged: hypnogram placement across gaps, scorer choice and partial scores (a warning is given);
-records above 61,440 bytes; two-digit header years for 1899/1970 placeholder starts; the start's fractional second is only
-in the sidecar; patient identifiers and absolute paths are written as before.
+Known limitations, as in `0.4.2+bdi.1`:
+
+- **Only the first channel table is reliably read.** A recording whose labels, references, rates or calibration change
+  later can carry the first table's values throughout, without a warning (CH-02, PARSE-C2). Hold such recordings out.
+- Partial hypnogram scores are reported, not exported. The first complete score is exported whatever its scorer number.
+- Records above 61,440 bytes; two-digit header years for 1899/1970 placeholder starts; the start's fractional second is
+  only in the sidecar.
+- Patient identity in the EDF header and source paths in the sidecar are written as before: BDI linkage reads them.
 
 ## 0.4.2+bdi.1 (2026-12-01)
 

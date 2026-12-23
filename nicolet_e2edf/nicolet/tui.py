@@ -272,6 +272,7 @@ def run_rich_wizard(*, title: str = "nicolet-e2edf") -> argparse.Namespace:
 
     output_dir = Prompt.ask("Output directory", default="./edf_drop")
     json_sidecar = Confirm.ask("Write JSON sidecars?", default=False)
+    overwrite = Confirm.ask("Replace existing output files?", default=False)
     resample_raw = Prompt.ask("Resample output to Hz? (blank for none)", default="", show_default=False)
     resample_to = float(resample_raw) if resample_raw.strip() else None
 
@@ -333,6 +334,7 @@ def run_rich_wizard(*, title: str = "nicolet-e2edf") -> argparse.Namespace:
         glob=glob_pattern,
         patient_json=Path(patient_json) if patient_json else None,
         json_sidecar=json_sidecar,
+        overwrite=overwrite,
         resample_to=resample_to,
         lowcut=lowcut,
         highcut=highcut,

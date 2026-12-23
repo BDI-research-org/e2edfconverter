@@ -8,6 +8,7 @@ import logging
 import os
 import re
 from fractions import Fraction
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -199,6 +200,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Optional notch filter frequency in Hz (e.g. 50 or 60 for powerline)",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace existing output. Without it, a recording whose output exists is not converted "
+        "and counts as a failure",
     )
     parser.add_argument("--verbose", action="store_true", help="Enable verbose logging")
     parser.add_argument(
@@ -1560,6 +1567,7 @@ def _write_json_sidecar(
     nrv_header: NervusHeader,
     signals: Sequence[dict[str, object]] | None = None,
     segment_index: int | None = None,
+    target: Path | None = None,
 ) -> None:
     """Write ML-friendly JSON sidecar with recording metadata.
     
@@ -1663,14 +1671,7 @@ def _write_json_sidecar(
         "event_count": len(system_events),
     }
     
-    sidecar_path = output_path.with_suffix(".json")
-    partial_path = partial_name(sidecar_path)
-    try:
-        partial_path.write_text(json.dumps(payload, indent=2, allow_nan=False))
-        os.replace(partial_path, sidecar_path)
-    except BaseException:
-        partial_path.unlink(missing_ok=True)
-        raise
+    (target or output_path.with_suffix(".json")).write_text(json.dumps(payload, indent=2, allow_nan=False))
 
 
 def _columns(data: np.ndarray | Sequence[np.ndarray]) -> list[np.ndarray]:
@@ -1710,6 +1711,18 @@ def _missing_sample_events(
     ]
 
 
+def _require_free_outputs(outputs: Sequence[Path], *, overwrite: bool, json_sidecar: bool) -> None:
+    """Refuse to replace earlier output without permission, or to leave a sidecar describing another EDF."""
+    sidecars = [path.with_suffix(".json") for path in outputs]
+    existing = [path for path in (*outputs, *sidecars) if path.exists()]
+    if existing and not overwrite:
+        raise FileExistsError(f"{len(existing)} output file(s) already exist; use --overwrite to replace them")
+    if not json_sidecar and any(path.exists() for path in sidecars):
+        raise FileExistsError(
+            "An existing JSON sidecar would no longer describe its EDF; add --json-sidecar to replace both"
+        )
+
+
 def _write_outputs(
     output: Path,
     data: np.ndarray | Sequence[np.ndarray],
@@ -1726,38 +1739,46 @@ def _write_outputs(
     json_sidecar: bool,
     prefilter: Sequence[str] = (),
     segment_index: int | None = None,
+    overwrite: bool = False,
 ) -> None:
-    """Write one EDF and, when asked, its sidecar. A failed sidecar leaves no EDF without one."""
+    """Write one EDF and, when asked, its sidecar.
+
+    Both are complete beside their targets before either replaces one, so a failure leaves earlier
+    output as it was.
+    """
     events = list(events) + _missing_sample_events(data, rates, start)
     columns = _columns(data)
-    write_edf(
-        output, data, float(rates[0]) if isinstance(data, np.ndarray) else list(rates), labels,
-        patient_meta, recording_start=start, annotations=events,
-        **({"prefilter": prefilter} if any(prefilter) else {}),
-    )
-    if not json_sidecar:
-        return
-    signals = [
-        {
-            "sampling_rate_hz": float(rate),
-            "sample_count": int(vec.size),
-            "missing_sample_count": int(np.count_nonzero(np.isnan(vec))),
-            "source_index": int(channel),
-            "polarity_inverted": i in inverted,
-            "processing": prefilter[i] if prefilter else "",
-        }
-        for i, (vec, rate, channel) in enumerate(zip(columns, rates, source_channels))
-    ]
+    sidecar = output.with_suffix(".json")
+    staged_sidecar = partial_name(sidecar)
     try:
-        _write_json_sidecar(
-            output, source_path=source_path, sampling_rate=float(rates[0]), channel_labels=labels,
-            sample_count=max(vec.size for vec in columns), start_time=start, events=events,
-            nrv_header=header, signals=signals, segment_index=segment_index,
+        if json_sidecar:
+            signals = [
+                {
+                    "sampling_rate_hz": float(rate),
+                    "sample_count": int(vec.size),
+                    "missing_sample_count": int(np.count_nonzero(np.isnan(vec))),
+                    "source_index": int(channel),
+                    "polarity_inverted": i in inverted,
+                    "processing": prefilter[i] if prefilter else "",
+                }
+                for i, (vec, rate, channel) in enumerate(zip(columns, rates, source_channels))
+            ]
+            _write_json_sidecar(
+                output, source_path=source_path, sampling_rate=float(rates[0]), channel_labels=labels,
+                sample_count=max(vec.size for vec in columns), start_time=start, events=events,
+                nrv_header=header, signals=signals, segment_index=segment_index, target=staged_sidecar,
+            )
+        # Checked again here: another process may have written the same name during the conversion.
+        _require_free_outputs([output], overwrite=overwrite, json_sidecar=json_sidecar)
+        write_edf(
+            output, data, float(rates[0]) if isinstance(data, np.ndarray) else list(rates), labels,
+            patient_meta, recording_start=start, annotations=events,
+            **({"prefilter": prefilter} if any(prefilter) else {}),
         )
-    except BaseException:
-        output.unlink(missing_ok=True)
-        output.with_suffix(".json").unlink(missing_ok=True)
-        raise
+        if json_sidecar:
+            os.replace(staged_sidecar, sidecar)
+    finally:
+        staged_sidecar.unlink(missing_ok=True)
 
 
 def _segment_seconds(segment: SegmentInfo) -> float:
@@ -1821,11 +1842,32 @@ def _export_events(nrv_header, *, vendor_style: bool) -> list[EventItem]:
     gaps = _gap_events(segments, start)
     stages = _sleep_stage_events(nrv_header.SleepScores, start)
     if gaps and stages:
-        logger.warning(
-            "Hypnogram epochs are placed by epoch number; whether that number counts "
-            "the %d removed gap(s) is not established", len(gaps),
-        )
+        stages = _stages_on_signal(stages, segments, start)
     return list(normalize_events(events)) + stages + gaps
+
+
+def _stages_on_signal(stages: list[EventItem], segments: Sequence[SegmentInfo], start: datetime) -> list[EventItem]:
+    """Move epochs from the recording clock to the joined signal.
+
+    The epoch number counts clock time: in recordings with gaps the last number exceeds the recorded
+    signal but not the clock span. An epoch keeps the part of it that was recorded. One that lies
+    wholly inside a removed gap has no signal to describe and is left out.
+    """
+    starts = [0.0, *np.cumsum([_segment_seconds(seg) for seg in segments[:-1]]).tolist()]
+    placed = []
+    for stage in stages:
+        begin, end = (
+            _signal_time(moment, segments, starts)
+            for moment in (stage.date, stage.date + timedelta(seconds=stage.duration))
+        )
+        if end - begin >= 1e-3:
+            placed.append(replace(stage, date=start + timedelta(seconds=begin), duration=round(end - begin, 6)))
+    if len(placed) < len(stages):
+        logger.warning(
+            "%d of %d hypnogram epochs lie inside removed gaps and are not written",
+            len(stages) - len(placed), len(stages),
+        )
+    return placed
 
 
 def _adjust_events_for_gaps(
@@ -1934,6 +1976,7 @@ def convert_file(
     split_by_segment: bool = False,
     vendor_style: bool = False,
     status_cb=None,
+    overwrite: bool = False,
 ) -> Path:
     if status_cb:
         status_cb("read header")
@@ -1974,7 +2017,13 @@ def convert_file(
     output_dir.mkdir(parents=True, exist_ok=True)
     resolved_output = Path(output_path) if output_path else _candidate_output_path(input_path, output_dir, input_root)
     segments = nrv_header.Segments or []
-    if split_by_segment and len(segments) > 1:
+    split = split_by_segment and len(segments) > 1
+    _require_free_outputs(
+        [_segment_output_path(resolved_output, i, len(segments)) for i in range(len(segments))]
+        if split else [resolved_output],
+        overwrite=overwrite, json_sidecar=json_sidecar,
+    )
+    if split:
         sleep_written = 0
         for seg_idx, segment in enumerate(segments):
             if status_cb:
@@ -2027,7 +2076,7 @@ def convert_file(
                 segment_output, seg_data, seg_rates, seg_labels, patient_meta, segment_start,
                 segment_events, header=nrv_header, source_path=input_path,
                 source_channels=[channels[i] for i in present], inverted=seg_ecg,
-                json_sidecar=json_sidecar, segment_index=seg_idx + 1,
+                json_sidecar=json_sidecar, segment_index=seg_idx + 1, overwrite=overwrite,
                 prefilter=[
                     _prefilter_text(label, native, rate, lowcut, highcut, notch)
                     for label, native, rate in zip(seg_labels, native_rates, seg_rates)
@@ -2089,7 +2138,7 @@ def convert_file(
         resolved_output, signals, rates, recovered_channel_labels, patient_meta,
         nrv_header.startDateTime, _export_events(nrv_header, vendor_style=vendor_style),
         header=nrv_header, source_path=input_path, source_channels=channels,
-        inverted=ecg_indices, json_sidecar=json_sidecar,
+        inverted=ecg_indices, json_sidecar=json_sidecar, overwrite=overwrite,
         prefilter=[
             _prefilter_text(label, native, rate, lowcut, highcut, notch)
             for label, native, rate in zip(recovered_channel_labels, native_rates, rates)
@@ -2189,6 +2238,7 @@ def main(argv: list[str] | None = None) -> int:
                 notch=getattr(args, "notch", None),
                 split_by_segment=bool(getattr(args, "split_by_segment", False)),
                 vendor_style=bool(getattr(args, "vendor_style", False)),
+                overwrite=bool(getattr(args, "overwrite", False)),
                 status_cb=status_cb,
             )
 
@@ -2206,9 +2256,6 @@ def main(argv: list[str] | None = None) -> int:
             title="nicolet-e2edf",
         )
 
-    existing = sum(path.exists() for path in resolved_outputs.values())
-    if existing:
-        logger.warning("%d existing output file(s) will be overwritten", existing)
     success = 0
     for source_path, source_root in inputs_with_roots:
         try:
@@ -2225,6 +2272,7 @@ def main(argv: list[str] | None = None) -> int:
                 notch=args.notch,
                 split_by_segment=bool(getattr(args, "split_by_segment", False)),
                 vendor_style=bool(getattr(args, "vendor_style", False)),
+                overwrite=bool(getattr(args, "overwrite", False)),
             )
             success += 1
         except Exception as exc:  # pragma: no cover - logged for CLI feedback

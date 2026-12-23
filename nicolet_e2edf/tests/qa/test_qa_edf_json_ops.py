@@ -411,7 +411,7 @@ def test_ops_interrupted_write_atomic_reference_passes(tmp_path, monkeypatch):
     assert dest.read_bytes() == good
 
 
-def test_ops_second_invocation_silently_overwrites_same_output_name(monkeypatch, tmp_path):
+def test_ops_replacing_output_needs_permission_and_replaces_the_pair(monkeypatch, tmp_path):
     _fake_env(monkeypatch, tmp_path, data=np.tile(np.arange(256.0), (1, 1)))
     a = tmp_path / "A" / "case.e"
     b = tmp_path / "B" / "case.e"
@@ -422,8 +422,13 @@ def test_ops_second_invocation_silently_overwrites_same_output_name(monkeypatch,
     assert cli.main(["--in", str(a), "--out", str(out), "--json-sidecar"]) == 0
     first = (out / "case.edf").read_bytes()
     _fake_env(monkeypatch, tmp_path, data=np.tile(np.arange(256.0) * 3, (1, 1)))
-    assert cli.main(["--in", str(b), "--out", str(out), "--json-sidecar"]) == 0
-    assert (out / "case.edf").read_bytes() != first  # overwritten: no refusal, no warning, no provenance of A kept
+    sidecar = (out / "case.json").read_bytes()
+    again = ["--in", str(b), "--out", str(out)]
+    assert cli.main([*again, "--json-sidecar"]) == 1
+    assert cli.main([*again, "--overwrite"]) == 1  # the old sidecar would describe another EDF
+    assert (out / "case.edf").read_bytes() == first and (out / "case.json").read_bytes() == sidecar
+    assert cli.main([*again, "--json-sidecar", "--overwrite"]) == 0
+    assert (out / "case.edf").read_bytes() != first and len(list(out.iterdir())) == 2
     assert json.loads((out / "case.json").read_text())["source_file"].endswith(os.path.join("B", "case.e"))
 
 
@@ -433,6 +438,31 @@ def test_ops_json_failure_leaves_no_orphan_edf(monkeypatch, tmp_path):
     out = tmp_path / "out"
     cli.main(["--in", str(_src(tmp_path)), "--out", str(out), "--json-sidecar"])
     assert not (out / "case.edf").exists() or (out / "case.json").exists()
+
+
+@pytest.mark.parametrize("stage", ["_write_json_sidecar", "write_edf"])
+def test_ops_failed_replacement_keeps_the_earlier_pair(monkeypatch, tmp_path, stage):
+    _fake_env(monkeypatch, tmp_path)
+    out = tmp_path / "out"
+    command = ["--in", str(_src(tmp_path)), "--out", str(out), "--json-sidecar", "--overwrite"]
+    assert cli.main(command) == 0
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    monkeypatch.setattr(cli, stage, lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    assert cli.main(command) == 1
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+
+
+def test_ops_existing_output_does_not_stop_the_rest_of_a_batch(monkeypatch, tmp_path):
+    _fake_env(monkeypatch, tmp_path)
+    source = tmp_path / "in"
+    source.mkdir()
+    for name in ("a.e", "b.e"):
+        (source / name).write_bytes(b"\x00")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.edf").write_bytes(b"earlier")
+    assert cli.main(["--in", str(source), "--out", str(out)]) == 1
+    assert (out / "a.edf").read_bytes() == b"earlier" and (out / "b.edf").exists()
 
 
 # ---------------------------------------------------------------- JSON-02

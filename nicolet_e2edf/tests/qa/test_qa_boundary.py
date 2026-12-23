@@ -679,16 +679,15 @@ def _hypno_onsets(path):
     return [o for o, _t in user_tals(path)]
 
 
-def test_B_EVT_4_hypnogram_epochs_whole_vs_split_pinned(tmp_path, monkeypatch):
-    """Interaction SEG gap x HYPNO x EDF record size: 9 epochs (onsets 0..240 s) on a 200 s file.
-    Split mode is gap-correct (segment-relative) but silently DROPS the epoch that starts in the removed gap (120 s);
-    whole-file mode keeps all 9 on the original clock, two of them (210, 240 s) beyond the 200 s of data."""
+def test_B_EVT_4_hypnogram_epochs_agree_between_whole_and_split_files(tmp_path, monkeypatch):
+    """Interaction SEG gap x HYPNO x EDF record size: 9 epochs (clock 0..240 s) on a 200 s file.
+    Both modes leave out the epoch inside the removed gap (120 s) and place the others on the same samples."""
     scores = sleep([(2, 30, i) for i in range(1, 10)])
     (tmp_path / "w").mkdir()
     rc, out = run_main_events(monkeypatch, tmp_path / "w", _gap_segments(), [], scores)
     onsets = _hypno_onsets(next(out.glob("*.edf")))
-    onsets.remove(100.0)  # the recording-gap mark
-    assert onsets == [0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0, 210.0, 240.0]
+    onsets.remove(100.0)  # the recording-gap mark, at the same time as the first epoch after the gap
+    assert onsets == [0.0, 30.0, 60.0, 90.0, 100.0, 130.0, 160.0, 190.0]
     assert decode(next(out.glob("*.edf"))).n_records_actual == 200
     (tmp_path / "s").mkdir()
     rc, out = run_main_events(monkeypatch, tmp_path / "s", _gap_segments(), [], scores, extra=("--split-by-segment",))

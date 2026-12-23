@@ -235,21 +235,6 @@ def test_disc01_same_stem_e_and_eeg_get_distinct_digest_names(tmp_path, patch_cl
     assert len(names) == 2 and all(n.startswith("case_") for n in names)
 
 
-def test_disc01_cross_invocation_overwrite_is_silent_documented(tmp_path, patch_cli):
-    """Two different sources with the same stem, converted in two invocations into the same
-    --out. The digest only protects within one invocation."""
-    _touch(tmp_path / "a" / "rec.e")
-    _touch(tmp_path / "b" / "rec.e")
-    patch_cli["factory"] = lambda p: make_header(p)
-    patch_cli["data"] = lambda p: np.full((1, 8), 10.0 if "/a/" in str(p) else 99.0, np.float32)
-    out = tmp_path / "out"
-    assert cli.main(["--in", str(tmp_path / "a" / "rec.e"), "--out", str(out)]) == 0
-    assert cli.main(["--in", str(tmp_path / "b" / "rec.e"), "--out", str(out)]) == 0
-    assert (out / "rec.edf").exists()
-    assert len(list(out.glob("*.edf"))) == 1  # b/rec.e replaced a/rec.e
-
-
-@pytest.mark.xfail(strict=True, reason="DISC-01: second invocation silently overwrites the first source's EDF (no existence guard)")
 def test_disc01_cross_invocation_must_not_destroy_earlier_output(tmp_path, patch_cli):
     _touch(tmp_path / "a" / "rec.e")
     _touch(tmp_path / "b" / "rec.e")

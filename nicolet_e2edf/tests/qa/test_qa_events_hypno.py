@@ -243,6 +243,7 @@ def test_hypno1_only_changes_stage_onsets_with_skipped_index_and_gap(monkeypatch
 
     candidate_edf, _ = run_convert(monkeypatch, candidate, segments, events, scores, n_samples=100)
     monkeypatch.setattr(cli, "_sleep_stage_events", original)
+    monkeypatch.setattr(cli, "_stages_on_signal", lambda stages, *_: stages)
     baseline_edf, _ = run_convert(monkeypatch, baseline, segments, events, scores, n_samples=100)
     a, b = [decode(path) for path in (baseline_edf, candidate_edf)]
     np.testing.assert_array_equal(a.data_signals()[0].digital, b.data_signals()[0].digital)
@@ -253,7 +254,7 @@ def test_hypno1_only_changes_stage_onsets_with_skipped_index_and_gap(monkeypatch
                       for _, onset, duration, texts in tals if texts[0].startswith("Sleep stage "))
 
     assert stages(a_tals) == [(0, 30, "Sleep stage N2"), (30, 10, "Sleep stage R"), (30, 30, "Sleep stage N2")]
-    assert stages(b_tals) == [(0, 30, "Sleep stage N2"), (30, 30, "Sleep stage N2"), (90, 10, "Sleep stage R")]
+    assert stages(b_tals) == [(0, 30, "Sleep stage N2"), (30, 20, "Sleep stage N2"), (60, 10, "Sleep stage R")]
     assert [t for t in a_tals if not t[3][0].startswith("Sleep stage ")] == [
         t for t in b_tals if not t[3][0].startswith("Sleep stage ")]
     assert any("Marked event" in tal[3][0] and float(tal[1]) == 55 for tal in b_tals)
@@ -372,20 +373,21 @@ def test_gap_ordinary_event_is_shifted_by_gap(monkeypatch, tmp_path):
     assert on == [130.0]
 
 
-@pytest.mark.xfail(strict=True, reason="HYPNO-2: hypnogram events are appended after gap adjustment, on original clock (180 s) while ordinary events and data are on gap-removed clock (130 s)")
 def test_gap_hypnogram_epoch_shifted_like_events(monkeypatch, tmp_path):
     # epoch idx 7 (30 s grid) starts at original-clock 180 s, i.e. 30 s into segment 1 => EDF time 130 s
     scores = [sleep_info([(2, 30, 7)])]
     path, _ = run_convert(monkeypatch, tmp_path, _gap_segments(), [], sleep_scores=scores)
     _, _, tals = decode_tals(path)
-    assert [float(t[1]) for t in user_tals(tals)] == [130.0]
+    assert [float(t[1]) for t in user_tals(tals) if not t[3][0].startswith("Recording gap")] == [130.0]
 
 
-def test_gap_hypnogram_current_onset_is_original_clock(monkeypatch, tmp_path):
-    scores = [sleep_info([(2, 30, 7)])]
-    path, _ = run_convert(monkeypatch, tmp_path, _gap_segments(), [], sleep_scores=scores)
-    _, _, tals = decode_tals(path)
-    assert [float(t[1]) for t in user_tals(tals) if not t[3][0].startswith("Recording gap")] == [180.0]
+def test_gap_hypnogram_keeps_only_the_recorded_part_of_an_epoch(monkeypatch, tmp_path, caplog):
+    """Signal 0-100 s and 150-250 s: epoch 4 is cut by the gap, epoch 5 lies inside it, epoch 6 starts at the join."""
+    segments = [seg(0, 100, 100), seg(150, 100, 100)]
+    path, _ = run_convert(monkeypatch, tmp_path, segments, [], sleep_scores=[sleep_info([(2, 30, i) for i in (3, 4, 5, 6)])])
+    stages = [t for t in user_tals(decode_tals(path)[2]) if t[3][0].startswith("Sleep stage")]
+    assert [(float(t[1]), float(t[2])) for t in stages] == [(60.0, 30.0), (90.0, 10.0), (100.0, 30.0)]
+    assert any("1 of 4 hypnogram epochs lie inside removed gaps" in r.getMessage() for r in caplog.records)
 
 
 # ===========================================================================
