@@ -2131,8 +2131,8 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
             "filename": str(nrv_header.filename),
         }
 
-    # A change of label, sensor or reference between segments is refused at conversion, not here, so
-    # that the metadata of such a recording stays readable.
+    # A change of slot count, label, sensor or reference between segments is refused at conversion, not
+    # here, so that the metadata of such a recording stays readable.
     for segment in nrv_header.Segments:
         width = len(segment.chName)
         if any(values.shape != (width,) for values in
@@ -2162,15 +2162,13 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
     nrv_header.excludedChannels = (np.where(~match_mask)[0] + 1).tolist()
     nrv_header.targetNumberOfChannels = len(matching_channels)
 
-    total_samples = 0
-    for seg_idx, segment in enumerate(nrv_header.Segments):
+    # The selected channels are those of the first table. Where a later one has another number of slots
+    # they have no common sample total, and none is made up.
+    same_slots = all(segment.sampleCount.size in (0, match_mask.size) for segment in nrv_header.Segments)
+    total_samples: int | None = 0 if same_slots else None
+    for segment in nrv_header.Segments if same_slots else ():
         if segment.sampleCount.size == 0:
             continue
-        if segment.sampleCount.size != match_mask.size:
-            raise ValueError(
-                f"Segment {seg_idx + 1} has {segment.sampleCount.size} channel slots; "
-                f"segment 1 has {match_mask.size}"
-            )
         try:
             total_samples += int(np.max(segment.sampleCount[match_mask]))
         except ValueError:

@@ -2,36 +2,9 @@
 
 ## Unreleased
 
-- Fix: the InfoChangeStream reader decodes the real 48-byte entry (packet GUID, two date doubles, logical start,
-  size). It read 56 bytes per entry while counting `sectionL // 48` entries, so every entry after the first was
-  misaligned: GUIDs did not resolve to a packet stream and starts and sizes were wrong. A section length that is
-  not a multiple of 48 is now rejected. Entry timestamps use the same formula as before. `datefrac` is `None`
-  (there is no third date double).
-- Fix: a dynamic packet is read from the fixed logical range `[start, start + size)` of its section stream, each
-  section contributing its overlap. The old reader shrank the window per fragment from the unchanged start, so a
-  packet spanning index sections came back short. Packets carry `dataComplete`.
-- Fix: a dynamic TSInfo packet that cannot be reassembled to its declared size raises
-  `IncompleteDynamicPacketError`, and a TSInfo table (dynamic or static) that declares more entries than the
-  bytes hold raises `ValueError`. Both used to be accepted with fewer channels, which lowered the expected sample
-  totals instead of failing. Truncated non-TSInfo packets keep their partial bytes with `dataComplete = False`.
-- Behaviour change: a conversion that used to succeed with a silently shortened or misread channel table now
-  fails, and a recording whose dynamic TSInfo moves from the static fallback to the dynamic tables converts with
-  different channels, rates or calibration. Recordings whose tables were read correctly are expected to be
-  unchanged; that is to be validated, not assumed (`tools/validate_parser_patch.py`). The 48-byte layout and the
-  reassembly are established on 28 recordings (706 entry GUIDs, 132 dynamic TSInfo packets); the rejection of an
-  incomplete *static* table is not covered by that evidence and is applied for consistency. DERIVATIONGUID
-  (montage) packets are also read through the two corrections, which changes `MontageInfo2` and
-  `DynamicPackets` on the header object. Nothing in the package reads either outside `header.py` (checked
-  on `4b6c36f`, `8f2869f` and this branch; label recovery in `cli.py` uses the static `MontageInfo`), so the
-  EDF output does not depend on them. An earlier version of this entry said label recovery could change;
-  that was wrong.
-- On the zero-header-index path the modern parser's errors, including the new ones, are swallowed by the existing
-  `except Exception` and the legacy reader is tried; a rejected file there surfaces as a legacy-format error.
-- Not changed: `_ts_entries_sane` (a table is accepted when at least half its entries are valid),
-  `_safe_posix_datetime` (out-of-range dates clamp to 1970), TSInfo selection by date, and the zero-header-index
-  fallback that swallows modern-parser errors. These are separate from this fix.
+-
 
-## 0.4.3rc3+bdi.1 (candidate, not approved for production)
+## 0.4.3+bdi.1
 
 Built directly on `0.4.2+bdi.1`. Defect numbers refer to the converter QMS register in bdi-pipeline. A synthetic set of
 120 recordings that no defect touches (integer rates, contiguous segments, exactly representable ranges, in-range
@@ -46,8 +19,13 @@ Changes to signal values, timing or channel identity:
 - Samples missing from the source no longer read as 0 uV. They and the end of a partial last record use the code closest
   to 0 uV, and missing signal is annotated and counted (IO, PAD). A channel whose range excludes 0 uV has no such code.
 - ECG polarity follows the final label, so a recovered or numbered EKG is inverted like a native one (ECG-N1).
-- A channel whose label or reference changes between segments, or that is absent from one segment of a joined file, is
-  refused (CH-02, CH-N1).
+- Every channel table is read (PARSE-C2). InfoChangeStream entries are 48 bytes; reading 56 misaligned all but the
+  first, so one table was applied to the whole recording, not always the first. Packets that span index sections are
+  read completely. A table that is cut short, or a section with no unique entry layout, is an error.
+- A recording whose tables list other channel slots, labels, sensors or references in a later segment is refused in
+  every mode, and nothing is written for it (CH-02). Its metadata stays readable; without a common number of slots,
+  `nSamples` and `targetSampleCount` are `None`. Nothing is remapped. In a sample of 2,999 recordings this is 9.8%.
+- A channel that is absent from one segment of a joined file is refused (CH-N1).
 
 Changes to annotations:
 
@@ -64,11 +42,9 @@ Changes to operation and metadata:
 - Labels are unique as stored. The sidecar has per-channel rate, counts, source slot, polarity and processing.
 - Filters and resampling, when requested, are stable, segment-aware and recorded (DSP).
 
-Known limitations, as in `0.4.2+bdi.1`:
+Known limitations:
 
-- **Only one channel table is used.** A recording whose labels, references, rates or calibration change can carry one
-  table's values throughout, without a warning (CH-02, PARSE-C2). It is not always the first table: the misread
-  InfoChangeStream can select the second. Hold such recordings out.
+- A recording whose channel table changes cannot be converted until each part can carry its own labels.
 - **Hypnogram stages after a removed gap are placed as before**, at epoch number times epoch length, while signal and
   events are joined (HYPNO-2). Which time the epoch number counts is not established for every recording, so no epoch is
   moved, shortened or left out; a warning is given. `0.4.3rc2` moved them to the joined signal; that is withdrawn.

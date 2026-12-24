@@ -233,6 +233,7 @@ def test_static_tsinfo_table_must_also_be_complete() -> None:
 
 
 def test_corrected_tsinfo_can_change_width_between_segments(tmp_path):
+    from nicolet_e2edf.nicolet import cli
     from nicolet_e2edf.nicolet.types import NervusHeader
 
     first, second = ts_packet(["Fp1", "Fp2"]), ts_packet(["Fp1"])
@@ -247,8 +248,9 @@ def test_corrected_tsinfo_can_change_width_between_segments(tmp_path):
         segments = hdr._read_segments(handle, packets, c.index, tables)
     assert [len(seg.sampleCount) for seg in segments] == [2, 1]
     header = NervusHeader(filename=tmp_path / "fixture.e", Segments=segments)
+    assert hdr._build_public_header(header)["label"] == ["Fp1", "Fp2"]
     with pytest.raises(ValueError, match="Segment 2 has 1 channel slots"):
-        hdr._build_public_header(header)
+        cli._require_constant_identity(header, [1, 2])
 
 
 def test_zero_index_modern_parser_error_survives(tmp_path, monkeypatch):
