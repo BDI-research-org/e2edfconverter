@@ -31,7 +31,7 @@
   `_safe_posix_datetime` (out-of-range dates clamp to 1970), TSInfo selection by date, and the zero-header-index
   fallback that swallows modern-parser errors. These are separate from this fix.
 
-## 0.4.3rc2+bdi.1 (candidate, not approved for production)
+## 0.4.3rc3+bdi.1 (candidate, not approved for production)
 
 Built directly on `0.4.2+bdi.1`. Defect numbers refer to the converter QMS register in bdi-pipeline. A synthetic set of
 120 recordings that no defect touches (integer rates, contiguous segments, exactly representable ranges, in-range
@@ -52,8 +52,6 @@ Changes to signal values, timing or channel identity:
 Changes to annotations:
 
 - Hypnogram stages use the nominal epoch grid (HYPNO-1). Multi-section and non-30 s hypnograms are read (HYPNO-03).
-- Hypnogram stages follow the recording clock across removed gaps, as events do (HYPNO-2). An epoch cut by a gap keeps
-  its recorded part as duration; an epoch wholly inside a gap is left out and counted in a warning.
 - Events follow recorded samples across removed gaps, keep their distance before the first sample, and are not merged
   when their text or duration differs. Each removed gap is annotated (EVENT, TIME).
 - Control characters, invalid durations and invalid dates no longer corrupt or misplace annotations (ANN, DATE-01).
@@ -70,6 +68,9 @@ Known limitations, as in `0.4.2+bdi.1`:
 
 - **Only the first channel table is reliably read.** A recording whose labels, references, rates or calibration change
   later can carry the first table's values throughout, without a warning (CH-02, PARSE-C2). Hold such recordings out.
+- **Hypnogram stages after a removed gap are placed as before**, at epoch number times epoch length, while signal and
+  events are joined (HYPNO-2). Which time the epoch number counts is not established for every recording, so no epoch is
+  moved, shortened or left out; a warning is given. `0.4.3rc2` moved them to the joined signal; that is withdrawn.
 - Partial hypnogram scores are reported, not exported. The first complete score is exported whatever its scorer number.
 - Records above 61,440 bytes; two-digit header years for 1899/1970 placeholder starts; the start's fractional second is
   only in the sidecar.
