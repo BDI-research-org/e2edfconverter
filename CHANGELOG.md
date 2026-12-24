@@ -39,8 +39,9 @@ Changes to operation and metadata:
 
 Known limitations, as in `0.4.2+bdi.1`:
 
-- **Only the first channel table is reliably read.** A recording whose labels, references, rates or calibration change
-  later can carry the first table's values throughout, without a warning (CH-02, PARSE-C2). Hold such recordings out.
+- **Only one channel table is used.** A recording whose labels, references, rates or calibration change can carry one
+  table's values throughout, without a warning (CH-02, PARSE-C2). It is not always the first table: the misread
+  InfoChangeStream can select the second. Hold such recordings out.
 - **Hypnogram stages after a removed gap are placed as before**, at epoch number times epoch length, while signal and
   events are joined (HYPNO-2). Which time the epoch number counts is not established for every recording, so no epoch is
   moved, shortened or left out; a warning is given. `0.4.3rc2` moved them to the joined signal; that is withdrawn.
