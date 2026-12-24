@@ -8,7 +8,6 @@ import logging
 import os
 import re
 from fractions import Fraction
-from dataclasses import replace
 from datetime import date, datetime, timedelta
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -1834,7 +1833,8 @@ def _gap_events(segments: Sequence[SegmentInfo] | None, start_time: datetime | N
 
 
 def _export_events(nrv_header, *, vendor_style: bool) -> list[EventItem]:
-    """All annotations of a whole-recording EDF, on the joined signal's time axis."""
+    """All annotations of a whole-recording EDF. Events and gap marks follow the joined signal; stages
+    stay at epoch number times epoch length."""
     segments, start = nrv_header.Segments, nrv_header.startDateTime
     events = _adjust_events_for_gaps(nrv_header.Events, segments, start)
     if vendor_style:
@@ -1842,32 +1842,13 @@ def _export_events(nrv_header, *, vendor_style: bool) -> list[EventItem]:
     gaps = _gap_events(segments, start)
     stages = _sleep_stage_events(nrv_header.SleepScores, start)
     if gaps and stages:
-        stages = _stages_on_signal(stages, segments, start)
-    return list(normalize_events(events)) + stages + gaps
-
-
-def _stages_on_signal(stages: list[EventItem], segments: Sequence[SegmentInfo], start: datetime) -> list[EventItem]:
-    """Move epochs from the recording clock to the joined signal.
-
-    The epoch number counts clock time: in recordings with gaps the last number exceeds the recorded
-    signal but not the clock span. An epoch keeps the part of it that was recorded. One that lies
-    wholly inside a removed gap has no signal to describe and is left out.
-    """
-    starts = [0.0, *np.cumsum([_segment_seconds(seg) for seg in segments[:-1]]).tolist()]
-    placed = []
-    for stage in stages:
-        begin, end = (
-            _signal_time(moment, segments, starts)
-            for moment in (stage.date, stage.date + timedelta(seconds=stage.duration))
-        )
-        if end - begin >= 1e-3:
-            placed.append(replace(stage, date=start + timedelta(seconds=begin), duration=round(end - begin, 6)))
-    if len(placed) < len(stages):
+        # HYPNO-2 is open: which time the epoch number counts across a removed gap is not established,
+        # so no epoch is moved, shortened or left out on an assumption.
         logger.warning(
-            "%d of %d hypnogram epochs lie inside removed gaps and are not written",
-            len(stages) - len(placed), len(stages),
+            "Hypnogram epochs are placed by epoch number; whether that number counts "
+            "the %d removed gap(s) is not established", len(gaps),
         )
-    return placed
+    return list(normalize_events(events)) + stages + gaps
 
 
 def _adjust_events_for_gaps(
