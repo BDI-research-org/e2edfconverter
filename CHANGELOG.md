@@ -4,7 +4,7 @@
 
 -
 
-## 0.4.3rc3+bdi.1 (candidate, not approved for production)
+## 0.4.3+bdi.1
 
 Built directly on `0.4.2+bdi.1`. Defect numbers refer to the converter QMS register in bdi-pipeline. A synthetic set of
 120 recordings that no defect touches (integer rates, contiguous segments, exactly representable ranges, in-range
@@ -19,8 +19,13 @@ Changes to signal values, timing or channel identity:
 - Samples missing from the source no longer read as 0 uV. They and the end of a partial last record use the code closest
   to 0 uV, and missing signal is annotated and counted (IO, PAD). A channel whose range excludes 0 uV has no such code.
 - ECG polarity follows the final label, so a recovered or numbered EKG is inverted like a native one (ECG-N1).
-- A channel whose label or reference changes between segments, or that is absent from one segment of a joined file, is
-  refused (CH-02, CH-N1).
+- Every channel table is read (PARSE-C2). InfoChangeStream entries are 48 bytes; reading 56 misaligned all but the
+  first, so one table was applied to the whole recording, not always the first. Packets that span index sections are
+  read completely. A table that is cut short, or a section with no unique entry layout, is an error.
+- A recording whose tables list other channel slots, labels, sensors or references in a later segment is refused in
+  every mode, and nothing is written for it (CH-02). Its metadata stays readable; without a common number of slots,
+  `nSamples` and `targetSampleCount` are `None`. Nothing is remapped. In a sample of 2,999 recordings this is 9.8%.
+- A channel that is absent from one segment of a joined file is refused (CH-N1).
 
 Changes to annotations:
 
@@ -37,11 +42,9 @@ Changes to operation and metadata:
 - Labels are unique as stored. The sidecar has per-channel rate, counts, source slot, polarity and processing.
 - Filters and resampling, when requested, are stable, segment-aware and recorded (DSP).
 
-Known limitations, as in `0.4.2+bdi.1`:
+Known limitations:
 
-- **Only one channel table is used.** A recording whose labels, references, rates or calibration change can carry one
-  table's values throughout, without a warning (CH-02, PARSE-C2). It is not always the first table: the misread
-  InfoChangeStream can select the second. Hold such recordings out.
+- A recording whose channel table changes cannot be converted until each part can carry its own labels.
 - **Hypnogram stages after a removed gap are placed as before**, at epoch number times epoch length, while signal and
   events are joined (HYPNO-2). Which time the epoch number counts is not established for every recording, so no epoch is
   moved, shortened or left out; a warning is given. `0.4.3rc2` moved them to the joined signal; that is withdrawn.

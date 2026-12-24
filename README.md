@@ -82,6 +82,7 @@ or `uv tool install "nicolet-e2edf[tui]"`, then run `nicolet-e2edf --ui`.
 | `--glob` | Filter pattern when input is a folder (e.g. `recording_*`) |
 | `--json-sidecar` | Also emit a `.json` with metadata (channels, events, etc.) |
 | `--split-by-segment` | Output one EDF per segment if the recording contains multiple segments |
+| `--overwrite` | Replace existing output. Without it, a recording whose output exists is not converted and counts as a failure |
 | `--vendor-style` | Suppress system events to better match vendor EDF exports |
 | `--resample-to` | Resample to a specific rate (Hz) (requires scipy) |
 | `--lowcut` | High-pass filter cutoff in Hz (requires scipy) |

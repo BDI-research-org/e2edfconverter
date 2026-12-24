@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .data import read_nervus_data
+from .data import read_nervus_data, require_equal_slots
 from .edf_writer import edf_labels, partial_name, write_edf
 from .header import canonical_event_text, normalize_events, read_nervus_header
 from .montage_recovery import (
@@ -886,6 +886,14 @@ def _require_constant_identity(header, channels: Iterable[int]) -> None:
     One EDF signal carries one label. Whether a relabelled slot is still the same
     physical stream is not established, so neither label may be applied to both.
     """
+    require_equal_slots(header)
+    # Every slot counts, exported or not: a table that lists other sensors gives no reason to trust
+    # that the remaining rows still describe the same stored streams.
+    tables = getattr(header, "TSInfoBySegment", None) or []
+    sensors = [[(e.label, e.activeSensor, e.refSensor) for e in table] for table in tables]
+    if any(table != sensors[0] for table in sensors[1:]):
+        raise RuntimeError("Channel table lists other labels, sensors or references in a later segment")
+
     segments = header.Segments or []
 
     def names(segment, zero_based: int) -> tuple[str, str]:

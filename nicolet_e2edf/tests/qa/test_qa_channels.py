@@ -240,12 +240,21 @@ def test_CH02_reference_change_between_segments(tmp_path, monkeypatch, caplog):
     assert j["reference"] != "common" or any(r.levelno >= logging.WARNING for r in caplog.records)
 
 
-def test_CH02_public_header_names_the_segment_with_other_slot_count(tmp_path):
-    for first, later in (([f"C{i}" for i in range(12)], ["C0", "C1"]), (["C0", "C1"], [f"C{i}" for i in range(12)])):
-        _, h = build(tmp_path, [dict(labels=first), dict(labels=later)])
-        with pytest.raises(ValueError, match="Segment 2 has"):
-            hdr._build_public_header(h)
+@pytest.mark.parametrize("first, later", [(12, 2), (2, 12)])
+@pytest.mark.parametrize("opts", [dict(), dict(split_by_segment=True), dict(resample_to=20.0)])
+def test_CH02_other_slot_count_keeps_metadata_readable_but_is_not_converted(tmp_path, monkeypatch, first, later, opts):
+    from nicolet_e2edf.nicolet.data import read_nervus_data
 
+    labels = [f"C{i}" for i in range(12)]
+    path, h = build(tmp_path, [dict(labels=labels[:first]), dict(labels=labels[:later])])
+    public = hdr._build_public_header(h)
+    assert public["label"] == labels[:first] and public["nSamples"] is None and h.targetSampleCount is None
+    assert h.startDateTime == h.Segments[0].date and public["Fs"] == h.targetSamplingRate
+    with pytest.raises(ValueError, match=f"Segment 2 has {later} channel slots; segment 1 has {first}"):
+        read_nervus_data(path, h, channels=[1])
+    with pytest.raises(ValueError, match=f"Segment 2 has {later} channel slots; segment 1 has {first}"):
+        convert(tmp_path, h, path, monkeypatch, **opts)
+    assert not list((tmp_path / "out").glob("*"))
 
 
 _TMP: list = []
@@ -280,29 +289,6 @@ def test_mutation_CH02_slot_count_error_passes_with_explicit_check():
     _, h = build(_tmp(), [dict(labels=[f"C{i}" for i in range(12)]), dict(labels=["C0", "C1"])])
     with pytest.raises(ValueError, match="segment 2"):
         fixed(h)
-
-
-@pytest.mark.parametrize("opts", [dict(), dict(split_by_segment=True), dict(resample_to=20.0)])
-def test_CH02_bypassed_header_shorter_later_segment_is_refused_on_all_paths(tmp_path, monkeypatch, opts):
-    segs = [dict(labels=[f"C{i}" for i in range(12)]), dict(labels=["C0", "C1"])]
-    path, h = build(tmp_path, segs)
-    finish_header(h)
-    with pytest.raises(RuntimeError, match="changes between segments"):
-        convert(tmp_path, h, path, monkeypatch, **opts)
-    assert not list((tmp_path / "out").glob("*.edf"))
-
-
-def test_CH02_pin_bypassed_header_later_segment_gains_slots_silently_drops_them(tmp_path, monkeypatch):
-    """Reverse shape, with the accidental header guard bypassed: channels first appearing in
-    a later segment are silently never exported (channels come from segment-1 / first packet).
-    Unreachable through read_nervus_header today (see IndexError test) but documents that the
-    only protection is the accidental mask mismatch."""
-    segs = [dict(labels=["C0", "C1"]), dict(labels=["C0", "C1", "C2", "C3"])]
-    path, h = build(tmp_path, segs)
-    finish_header(h)
-    out = convert(tmp_path, h, path, monkeypatch)
-    assert edf_labels(out / "rec.edf") == ["C0", "C1"]
-    assert jload(out / "rec.json")["channel_count"] == 2
 
 
 def _prop_zero_count_not_zero_trace(tmp_path, monkeypatch):

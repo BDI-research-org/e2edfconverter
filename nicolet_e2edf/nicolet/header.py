@@ -386,40 +386,131 @@ def _read_info_guids(
     return result
 
 
+# One InfoChangeStream entry: packet GUID (16), two date doubles (OLE-day base
+# and fraction), the logical start of the packet in its section stream (u64) and
+# its size in bytes (u64). The index section length is a multiple of this stride.
+_INFO_CHANGE_ENTRY = struct.Struct("<16sddQQ")
+
+
+class IncompleteDynamicPacketError(ValueError):
+    """A dynamic TSInfo packet could not be reassembled to its declared size."""
+
+
+def _reassemble_packet(
+    handle: BinaryIO,
+    sections: Sequence[MainIndexEntry],
+    start: int,
+    size: int,
+) -> bytes:
+    """Read ``size`` bytes at logical offset ``start`` of a section stream.
+
+    The packet occupies the fixed logical range ``[start, start + size)``. The
+    sections of its stream are concatenated in index order, so the range can
+    span several of them; each section contributes its overlap with the range.
+    The result is shorter than ``size`` only when the sections do not cover it.
+    """
+    stop = start + size
+    collected = bytearray()
+    section_start = 0
+    for section in sections:
+        section_end = section_start + section.sectionL
+        read_start = max(start, section_start)
+        read_end = min(stop, section_end)
+        if read_start < read_end:
+            handle.seek(section.offset + (read_start - section_start), 0)
+            collected.extend(_read_exact(handle, read_end - read_start))
+        section_start = section_end
+        if section_start >= stop:
+            break
+    return bytes(collected)
+
+
+def _section_info_changes(handle, static_packets, main_index, section_id, file_size):
+    """Select a uniquely supported entry layout for the fixed-QI index route."""
+    parts = _main_index_by_section(main_index, section_id)
+    length = sum(p.sectionL for p in parts)
+    if not parts or any(not 0 <= p.offset <= p.offset + p.sectionL <= file_size for p in parts):
+        raise ValueError("InfoChangeStream section missing or outside source")
+    if length == 0:
+        return [], None
+    if length > 1024**2:
+        raise ValueError("InfoChangeStream exceeds the validated read limit")
+    raw = _reassemble_packet(handle, parts, 0, length)
+    by_section = {}
+    for part in main_index:
+        by_section.setdefault(part.sectionIdx, []).append(part)
+    limits = {}
+    for static in static_packets:
+        target = by_section.get(static.index, [])
+        tag = static.tag.strip().upper()
+        if tag in limits:
+            limits[tag] = 0
+        elif target and all(0 <= p.offset <= p.offset + p.sectionL <= file_size for p in target):
+            limits[tag] = sum(p.sectionL for p in target)
+        else:
+            limits[tag] = 0
+    valid = []
+    for layout in (_INFO_CHANGE_ENTRY, struct.Struct("<16sdddQQ")):
+        if len(raw) != length or length % layout.size:
+            continue
+        entries = list(layout.iter_unpack(raw))
+        if all(
+            all(np.isfinite(dates)) and size > 0
+            and start + size <= limits.get(_mixed_endian_guid(guid)[1], 0)
+            for guid, *dates, start, size in entries
+        ):
+            valid.append((entries, layout.size))
+    if len(valid) != 1:
+        raise ValueError("InfoChangeStream has no unique supported entry layout")
+    entries, stride = valid[0]
+    return entries, (parts[0].offset, stride) if len(parts) == 1 else None
+
+
 def _read_dynamic_packets(
     handle: BinaryIO,
     static_packets: list[StaticPacket],
     main_index: list[MainIndexEntry],
+    *,
+    fixed_qi_file_size: int | None = None,
 ) -> list[dict[str, object]]:
     packet = _lookup_static(static_packets, idstr="InfoChangeStream")
     if packet is None:
         return []
-    index_entry = _main_index_by_position(main_index, packet.index)
-    if index_entry is None:
-        return []
+    if fixed_qi_file_size is not None:
+        entries, position = _section_info_changes(
+            handle, static_packets, main_index, packet.index, fixed_qi_file_size
+        )
+    else:
+        index_entry = _main_index_by_position(main_index, packet.index)
+        if index_entry is None:
+            return []
+        stride = _INFO_CHANGE_ENTRY.size
+        if index_entry.sectionL % stride:
+            raise ValueError(
+                f"InfoChangeStream length {index_entry.sectionL} is not a multiple of "
+                f"the {stride}-byte entry"
+            )
+        handle.seek(index_entry.offset, 0)
+        entries = (_INFO_CHANGE_ENTRY.unpack(_read_exact(handle, stride))
+                   for _ in range(index_entry.sectionL // stride))
+        position = index_entry.offset, stride
 
-    handle.seek(index_entry.offset, 0)
-    count = index_entry.sectionL // 48
     dynamic_packets: list[dict[str, object]] = []
-    for i in range(int(count)):
-        guid_compact, guid_pretty = _mixed_endian_guid(_read_exact(handle, 16))
-        base_days = _read_double(handle)
-        frac_days = _read_double(handle)
+    for i, (guid_raw, base_days, frac_days, *datefrac, internal_offset_start, packet_size) in enumerate(entries):
+        guid_compact, guid_pretty = _mixed_endian_guid(guid_raw)
         seconds = base_days * DAY_SECONDS + frac_days - DATETIME_MINUS_FACTOR
         timestamp = _safe_posix_datetime(seconds)
-        date_fraction = _read_double(handle)
-        internal_offset_start = _read_u64(handle)
-        packet_size = _read_u64(handle)
         dynamic_packets.append(
             {
-                "offset": index_entry.offset + (i + 1) * 48,
+                "offset": position[0] + (i + 1) * position[1] if position else None,
                 "guid": guid_compact,
                 "guidAsStr": guid_pretty,
                 "date": timestamp,
-                "datefrac": date_fraction,
+                "datefrac": datefrac[0] if datefrac else None,
                 "internalOffsetStart": internal_offset_start,
                 "packetSize": packet_size,
                 "data": b"",
+                "dataComplete": False,
                 "IDStr": STATIC_PACKET_ID_MAP.get(guid_pretty, "UNKNOWN"),
             }
         )
@@ -428,37 +519,25 @@ def _read_dynamic_packets(
         size = int(packet["packetSize"])
         if size <= 0:
             continue
-        static_packet = _lookup_static(static_packets, tag=packet["guidAsStr"])
+        if fixed_qi_file_size is not None:
+            static_packet = next(p for p in static_packets if p.tag.strip().upper() == packet["guidAsStr"])
+        else:
+            static_packet = _lookup_static(static_packets, tag=packet["guidAsStr"])
         if static_packet is None:
             continue
         sections = _main_index_by_section(main_index, static_packet.index)
         if not sections:
             continue
-
-        remaining = size
-        cursor = int(packet["internalOffsetStart"])
-        collected = bytearray()
-        accumulated_offset = 0
-        for section in sections:
-            section_start = accumulated_offset
-            section_end = section_start + section.sectionL
-            if cursor >= section_end:
-                accumulated_offset = section_end
-                continue
-            read_start = max(cursor, section_start)
-            read_end = min(cursor + remaining, section_end)
-            if read_end <= read_start:
-                accumulated_offset = section_end
-                continue
-            file_pos = section.offset + (read_start - section_start)
-            handle.seek(file_pos, 0)
-            chunk = _read_exact(handle, read_end - read_start)
-            collected.extend(chunk)
-            remaining -= len(chunk)
-            accumulated_offset = section_end
-            if remaining <= 0:
-                break
-        packet["data"] = bytes(collected)
+        data = _reassemble_packet(
+            handle, sections, int(packet["internalOffsetStart"]), size
+        )
+        packet["data"] = data
+        packet["dataComplete"] = len(data) == size
+        if packet["IDStr"] == "TSGUID" and len(data) != size:
+            # A truncated TSInfo table would be accepted with fewer channels.
+            raise IncompleteDynamicPacketError(
+                f"Dynamic TSInfo packet reassembled to {len(data)} of {size} declared bytes"
+            )
     return dynamic_packets
 
 
@@ -1344,10 +1423,13 @@ def _parse_tsinfo_entries(buffer: bytes, count_offset: int, data_offset: int) ->
     count = int.from_bytes(buffer[count_offset : count_offset + 4], "little")
     entries: list[TSEntry] = []
     offset = data_offset
+    available = max(0, len(buffer) - data_offset) // TS_ENTRY_STRIDE
+    if count > available:
+        raise ValueError(
+            f"TSInfo table declares {count} entries but holds only {available} complete entries"
+        )
     for _ in range(count):
         chunk = buffer[offset : offset + TS_ENTRY_STRIDE]
-        if len(chunk) < TS_ENTRY_STRIDE:
-            break
         inner = 0
         # Label (64 bytes UTF-16)
         label = _decode_utf16(chunk[inner : inner + TS_LABEL_SIZE * 2])
@@ -2049,6 +2131,19 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
             "filename": str(nrv_header.filename),
         }
 
+    # A change of slot count, label, sensor or reference between segments is refused at conversion, not
+    # here, so that the metadata of such a recording stays readable.
+    for segment in nrv_header.Segments:
+        width = len(segment.chName)
+        if any(values.shape != (width,) for values in
+               (segment.samplingRate, segment.scale, segment.sampleCount)):
+            raise ValueError("Segment sample geometry and calibration do not share channel slots")
+        if segment.eegOffset is not None and segment.eegOffset.shape != (width,):
+            raise ValueError("Segment offsets do not share channel slots")
+
+    if not width:
+        raise ValueError("Segments have no channel table")
+
     sampling_rates = nrv_header.Segments[0].samplingRate
     on_mask = np.ones_like(sampling_rates, dtype=bool)
     if nrv_header.ChannelInfo and len(nrv_header.ChannelInfo) == len(sampling_rates):
@@ -2060,22 +2155,20 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
     matching_channels = np.where(match_mask)[0]
     if matching_channels.size == 0:
         match_mask = on_mask if np.any(on_mask) else np.ones_like(sampling_rates, dtype=bool)
-        matching_channels = np.arange(len(sampling_rates))
+        matching_channels = np.flatnonzero(match_mask)
 
     nrv_header.targetSamplingRate = target_sampling_rate
     nrv_header.matchingChannels = (matching_channels + 1).tolist()
     nrv_header.excludedChannels = (np.where(~match_mask)[0] + 1).tolist()
     nrv_header.targetNumberOfChannels = len(matching_channels)
 
-    total_samples = 0
-    for seg_idx, segment in enumerate(nrv_header.Segments):
+    # The selected channels are those of the first table. Where a later one has another number of slots
+    # they have no common sample total, and none is made up.
+    same_slots = all(segment.sampleCount.size in (0, match_mask.size) for segment in nrv_header.Segments)
+    total_samples: int | None = 0 if same_slots else None
+    for segment in nrv_header.Segments if same_slots else ():
         if segment.sampleCount.size == 0:
             continue
-        if segment.sampleCount.size != match_mask.size:
-            raise ValueError(
-                f"Segment {seg_idx + 1} has {segment.sampleCount.size} channel slots; "
-                f"segment 1 has {match_mask.size}"
-            )
         try:
             total_samples += int(np.max(segment.sampleCount[match_mask]))
         except ValueError:
@@ -2245,7 +2338,9 @@ def read_nervus_header(path: str | Path, *, include_qi_index2: bool = True):
                 ):
                     main_index = _read_main_index(handle, qi_index_idx, nr_entries)
                     info_guids = _read_info_guids(handle, static_packets, main_index)
-                    dynamic_packets = _read_dynamic_packets(handle, static_packets, main_index)
+                    dynamic_packets = _read_dynamic_packets(
+                        handle, static_packets, main_index, fixed_qi_file_size=file_size
+                    )
                     patient_info = _read_patient_info(handle, static_packets, main_index)
                     sig_info = _read_signal_info(handle, static_packets, main_index)
                     channel_info = _read_channel_info(handle, static_packets, main_index)
