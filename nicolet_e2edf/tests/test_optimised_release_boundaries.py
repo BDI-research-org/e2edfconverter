@@ -183,12 +183,12 @@ def test_conversion_path_explicitly_skips_qi_index2(
         (
             np.array([[0.0], [1.0], [2.0], [0.5], [1.5]]),
             4,
-            "00800000ff7f00c0ff3f000000000000",
+            "00800000ff7f00c0ff3f008000800080",
         ),
         (
             np.array([[np.nan], [-np.inf], [np.inf], [2.0]]),
             4,
-            "008000800080ff7f",
+            "0080008000800080",
         ),
     ],
     ids=["full-record-rounding", "partial-record-padding", "non-finite-boundary"],
@@ -202,7 +202,7 @@ def test_vectorised_writer_data_bytes_match_golden(
     assert output.read_bytes()[header_bytes:] == bytes.fromhex(golden_hex)
 
 
-def test_coalesced_cap_short_read_zeroes_the_unavailable_suffix() -> None:
+def test_coalesced_cap_short_read_marks_missing_the_unavailable_suffix() -> None:
     payload = np.arange(12, dtype="<i2").tobytes()
 
     class ShortSecondSpan(io.BytesIO):
@@ -222,4 +222,4 @@ def test_coalesced_cap_short_read_zeroes_the_unavailable_suffix() -> None:
         max_span_bytes=8,
     )
     np.testing.assert_array_equal(output[0, :5], np.arange(5, dtype=np.float32))
-    np.testing.assert_array_equal(output[0, 5:], np.zeros(7, dtype=np.float32))
+    assert np.isnan(output[0, 5:]).all()

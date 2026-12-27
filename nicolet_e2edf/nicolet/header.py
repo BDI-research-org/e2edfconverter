@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import re
 import struct
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -486,7 +487,10 @@ def _read_patient_info(
             value = _read_double(handle)
             if prop_id in (7, 8):
                 # Convert OLE days to datetime
-                info[INFO_PROPS[prop_id - 1]] = _ole_to_datetime(value)
+                try:
+                    info[INFO_PROPS[prop_id - 1]] = _ole_to_datetime(value)
+                except ValueError:
+                    info[INFO_PROPS[prop_id - 1]] = None
             else:
                 info[INFO_PROPS[prop_id - 1]] = value
         else:
@@ -1439,8 +1443,11 @@ def _read_tsinfo_packets(
 # ---------------------------------------------------------------------------
 
 def _ole_to_datetime(value: float) -> datetime:
-    seconds = value * DAY_SECONDS - DATETIME_MINUS_FACTOR
-    return _safe_posix_datetime(seconds)
+    """Convert OLE days to a datetime; an unrepresentable value raises instead of becoming 1970."""
+    try:
+        return POSIX_EPOCH + timedelta(seconds=value * DAY_SECONDS - DATETIME_MINUS_FACTOR)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("Stored timestamp is not a valid date") from exc
 
 
 def _select_tsinfo_for_segment(
@@ -1479,22 +1486,37 @@ def _read_segments(
     index_entries = _main_index_by_section(main_index, segment_packet.index)
     if not index_entries:
         return []
-    index_entry = index_entries[0]
-    handle.seek(index_entry.offset, 0)
-    count = index_entry.sectionL // 152
+    # The segment table can continue in later main-index sections.
+    stream = bytearray()
+    for entry in index_entries:
+        handle.seek(entry.offset, 0)
+        stream.extend(handle.read(entry.sectionL))
+    if len(stream) // 152 < sum(entry.sectionL for entry in index_entries) // 152:
+        raise EOFError("SegmentStream extends beyond the end of the file")
+    if len(stream) % 152:
+        logger.warning("SegmentStream ends with an incomplete %d-byte entry", len(stream) % 152)
     segments: list[SegmentInfo] = []
-    for _ in range(int(count)):
-        date_ole = _read_double(handle)
+    for position in range(0, len(stream) - 151, 152):
+        date_ole, duration = struct.unpack_from("<d8xd", stream, position)
+        if not np.isfinite(duration) or duration < 0:
+            raise ValueError(f"Segment {len(segments) + 1} has an invalid duration")
         date = _ole_to_datetime(date_ole)
-        handle.seek(8, 1)
-        duration = _read_double(handle)
-        handle.seek(128, 1)
 
         ts_info = _select_tsinfo_for_segment(date, ts_packets)
+        end = date + timedelta(seconds=duration)
+        if any(
+            pkt.get("date") and date < pkt["date"] < end and pkt["entries"] != ts_info
+            for pkt in ts_packets
+        ):
+            logger.warning(
+                "Segment %d: the channel table changes inside the segment; "
+                "the table valid at its start is applied throughout",
+                len(segments) + 1,
+            )
         sampling = np.array([entry.samplingRate for entry in ts_info], dtype=float)
         scale = np.array([entry.resolution for entry in ts_info], dtype=float)
         eeg_offset = np.array([entry.eeg_offset for entry in ts_info], dtype=float)
-        if np.allclose(scale, 0.0):
+        if np.all(scale == 0.0):
             scale = np.ones_like(scale)
         sample_counts = np.rint(sampling * duration).astype(int)
         segments.append(
@@ -1616,6 +1638,7 @@ def _read_events(
     buffer = BytesIO(stream_bytes)
     events: list[EventItem] = []
     offset = 0
+    skipped = undated = 0
     while offset + 24 <= stream_len:
         buffer.seek(offset, 0)
         guid = _read_exact(buffer, 16)
@@ -1627,6 +1650,7 @@ def _read_events(
             offset = next_offset
             continue
         if packet_length < 240 or packet_length > 1_000_000 or offset + packet_length > stream_len:
+            skipped += 1
             next_offset = stream_bytes.find(_EVENT_PACKET_GUID, offset + 1)
             if next_offset < 0:
                 break
@@ -1657,7 +1681,8 @@ def _read_events(
         buffer.seek(16, 1)
 
         # Label (32 UTF-16 chars = 64 bytes)
-        label = _read_exact(buffer, 32 * 2).decode("utf-16le", errors="ignore").rstrip("\x00 ")
+        label = _read_exact(buffer, 32 * 2).decode("utf-16le", errors="ignore")
+        label = label.split("\x00", 1)[0].rstrip()  # bytes after the terminator are stale
         if label == "-":
             label = ""
 
@@ -1686,15 +1711,16 @@ def _read_events(
         if label_text == "Event Comment" and annotation and not label:
             label = annotation
             annotation = None
-        event_time = _ole_to_datetime(date_ole + date_fraction / DAY_SECONDS)
+        try:
+            event_time = _ole_to_datetime(date_ole + date_fraction / DAY_SECONDS)
+        except ValueError:
+            event_time = None
+            undated += 1
         seg_index = None
-        if segments:
-            seg_index = 0
-            for idx, segment in enumerate(segments):
-                if segment.date and segment.date <= event_time:
-                    seg_index = idx
-                else:
-                    break
+        if segments and event_time is not None:
+            # The latest segment that had started, or the first for an earlier event.
+            started = [i for i, seg in enumerate(segments) if seg.date and seg.date <= event_time]
+            seg_index = max(started, key=lambda i: segments[i].date, default=0)
         is_epoch = duration > 0.0
 
         events.append(
@@ -1715,6 +1741,10 @@ def _read_events(
         )
         offset += packet_length
 
+    if skipped:
+        logger.warning("%d malformed event packet(s) skipped", skipped)
+    if undated:
+        logger.warning("%d event(s) without a valid date are left out of the EDF", undated)
     return events
 
 
@@ -1893,7 +1923,7 @@ def _normalize_event(event: EventItem, event_type_info: Mapping[str, str] | None
     if event_type_info and event.GUID in event_type_info and event.IDStr == "UNKNOWN":
         event.IDStr = event_type_info[event.GUID]
 
-    if event.label and not any(ch.isascii() and ch.isalnum() for ch in event.label):
+    if event.label and not any(ch.isalnum() for ch in event.label):
         event.label = None
     if event.IDStr == "Impedanse":
         label_text = (event.label or "").lower()
@@ -2038,9 +2068,14 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
     nrv_header.targetNumberOfChannels = len(matching_channels)
 
     total_samples = 0
-    for segment in nrv_header.Segments:
+    for seg_idx, segment in enumerate(nrv_header.Segments):
         if segment.sampleCount.size == 0:
             continue
+        if segment.sampleCount.size != match_mask.size:
+            raise ValueError(
+                f"Segment {seg_idx + 1} has {segment.sampleCount.size} channel slots; "
+                f"segment 1 has {match_mask.size}"
+            )
         try:
             total_samples += int(np.max(segment.sampleCount[match_mask]))
         except ValueError:
@@ -2067,6 +2102,7 @@ def _build_public_header(nrv_header: NervusHeader) -> dict[str, object]:
 # Hypnogram (sleep stage) extraction
 # ---------------------------------------------------------------------------
 
+_HYPNO_GRIDS = (10, 15, 20, 30, 60)
 _HYPNO_RECORD = struct.Struct("<III")  # stage_code, epoch_duration_s, epoch_index_1based
 
 
@@ -2097,18 +2133,17 @@ def _try_parse_hypno(data: bytes) -> SleepScoreInfo | None:
     if n_records < 1:
         return None
     epochs: list[SleepEpoch] = []
-    thirty_count = 0
     for i in range(n_records):
         stage, dur, epoch_idx = _HYPNO_RECORD.unpack_from(record_data, i * 12)
         if stage > 7 or dur < 1 or dur > 300 or epoch_idx < 1:
             return None
-        if dur == 30:
-            thirty_count += 1
         epochs.append(SleepEpoch(stage=stage, duration=dur, index=epoch_idx))
-    # At least half of epochs should be 30-second epochs (last epoch may be shorter)
-    if n_records >= 10 and thirty_count < n_records * 0.5:
+    # The commonest duration is the scoring grid (the last epoch may be shorter). A blob
+    # without a dominant, conventional epoch length is not a hypnogram.
+    grid, share = Counter(epoch.duration for epoch in epochs).most_common(1)[0]
+    if n_records >= 10 and (share < n_records * 0.5 or grid not in _HYPNO_GRIDS):
         return None
-    return SleepScoreInfo(algorithm="", epoch_duration=30, epochs=epochs)
+    return SleepScoreInfo(algorithm="", epoch_duration=grid, epochs=epochs)
 
 
 def _read_hypnogram(
@@ -2142,12 +2177,17 @@ def _read_hypnogram(
         index_entries = _main_index_by_section(main_index, pkt.index)
         if not index_entries:
             continue
-        index_entry = index_entries[0]
-        if index_entry.sectionL < 24:
-            continue
-        handle.seek(index_entry.offset, 0)
-        data = handle.read(index_entry.sectionL)
-        score = _try_parse_hypno(data)
+        parts = []
+        for index_entry in index_entries:
+            handle.seek(index_entry.offset, 0)
+            parts.append(handle.read(index_entry.sectionL))
+        score = _try_parse_hypno(b"".join(parts))
+        if score is None and len(parts) > 1:
+            score = _try_parse_hypno(parts[0])
+            if score is not None:
+                logger.warning("Hypnogram continues in index sections that could not be decoded")
+        if score is None and len(parts[0]) >= 24 and struct.unpack_from("<III", parts[0])[2]:
+            logger.warning("A hypnogram that starts after epoch 1 was found and is not exported")
         if score is not None:
             results.append(score)
 
@@ -2190,6 +2230,9 @@ def read_nervus_header(path: str | Path, *, include_qi_index2: bool = True):
                 file_size = filename.stat().st_size
             except OSError:
                 file_size = 0
+            static_packets: list[StaticPacket] = []
+            main_index: list[MainIndexEntry] = []
+            modern_error: Exception | None = None
             try:
                 static_packets = _read_static_packets(handle)
                 qi_index = _read_qi_index(handle, len(static_packets))
@@ -2251,8 +2294,11 @@ def read_nervus_header(path: str | Path, *, include_qi_index2: bool = True):
                     )
                     public_header = _build_public_header(header)
                     return public_header, header
-            except Exception:
-                pass
+            except Exception as exc:
+                if main_index and _lookup_static(static_packets, idstr="SegmentStream") is not None:
+                    raise ValueError("Nicolet tables were found but could not be read") from exc
+                modern_error = exc
+                logger.info("Reading as legacy Nicolet; modern tables failed: %s", exc)
             try:
                 from .legacy import read_legacy_header
 
@@ -2260,7 +2306,8 @@ def read_nervus_header(path: str | Path, *, include_qi_index2: bool = True):
             except Exception as exc:
                 raise ValueError(
                     "Unsupported legacy Nicolet file format (pre-ca. 2012)"
-                ) from exc
+                    + (f"; modern tables also failed: {modern_error}" if modern_error else "")
+                ) from (modern_error or exc)
             public_header = _build_public_header(legacy_header)
             return public_header, legacy_header
 

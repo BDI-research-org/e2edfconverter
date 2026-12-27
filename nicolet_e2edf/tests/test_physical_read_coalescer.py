@@ -193,7 +193,7 @@ def test_segment_window_across_contiguous_sections_is_exact(tmp_path: Path) -> N
     np.testing.assert_array_equal(coalesced[0], expected.astype(np.float32))
 
 
-def test_truncation_matches_old_partial_read_and_zero_fill(tmp_path: Path) -> None:
+def test_truncation_matches_old_partial_read_and_marks_missing(tmp_path: Path) -> None:
     raw = np.asarray([1, -2, 3, -4, 5], dtype="<i2")
     recording = tmp_path / "truncated.e"
     recording.write_bytes(raw.tobytes())
@@ -202,7 +202,7 @@ def test_truncation_matches_old_partial_read_and_zero_fill(tmp_path: Path) -> No
     coalesced = read_nervus_data(recording, header, coalesce_reads=True)
     np.testing.assert_array_equal(coalesced, old)
     np.testing.assert_array_equal(coalesced[0, :5], raw * 1.5 + 2.0)
-    np.testing.assert_array_equal(coalesced[0, 5:], np.zeros(3, dtype=np.float32))
+    assert np.isnan(coalesced[0, 5:]).all()
 
 
 def test_short_read_halts_later_logical_section_even_if_its_offset_is_readable(
@@ -218,7 +218,7 @@ def test_short_read_halts_later_logical_section_even_if_its_offset_is_readable(
     old = read_nervus_data(recording, header)
     coalesced = read_nervus_data(recording, header, coalesce_reads=True)
     np.testing.assert_array_equal(coalesced, old)
-    np.testing.assert_array_equal(coalesced, np.zeros((1, 4), dtype=np.float32))
+    assert np.isnan(coalesced).all()
 
 
 def test_mixed_rate_rejection_is_unchanged(tmp_path: Path) -> None:

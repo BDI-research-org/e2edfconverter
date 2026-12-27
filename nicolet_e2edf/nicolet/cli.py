@@ -5,16 +5,17 @@ import fnmatch
 import hashlib
 import json
 import logging
+import os
 import re
 from fractions import Fraction
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 import numpy as np
 
 from .data import read_nervus_data
-from .edf_writer import write_edf
+from .edf_writer import edf_labels, partial_name, write_edf
 from .header import canonical_event_text, normalize_events, read_nervus_header
 from .montage_recovery import (
     DIRECT_ID_NAME_SOURCES,
@@ -199,6 +200,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional notch filter frequency in Hz (e.g. 50 or 60 for powerline)",
     )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace existing output. Without it, a recording whose output exists is not converted "
+        "and counts as a failure",
+    )
     parser.add_argument("--verbose", action="store_true", help="Enable verbose logging")
     parser.add_argument(
         "--ui",
@@ -234,7 +241,9 @@ def _patient_meta_from_header(nrv_header) -> dict[str, str]:
     patient_sex = _SEX_GUID_MAP.get(sex_raw, sex_raw if sex_raw else "X")
 
     dob = info.get("DOB")
-    if dob is not None and hasattr(dob, "strftime"):
+    if isinstance(dob, datetime) and dob.date() == date(1899, 12, 30):
+        birthdate = ""  # stored zero: Nicolet's "not set"
+    elif dob is not None and hasattr(dob, "strftime"):
         birthdate = dob.strftime("%Y-%m-%d")
     else:
         birthdate = str(dob).strip() if dob else ""
@@ -292,17 +301,10 @@ def _discover_inputs(input_path: Path, glob_pattern: str) -> list[Path]:
         def _add(pattern: str) -> None:
             candidates.update(input_path.glob(pattern))
 
-        normalized = glob_pattern.lower()
-        if normalized.endswith(".e"):
-            _add(glob_pattern)
-            _add(glob_pattern[:-2] + ".eeg")
-        elif normalized.endswith(".eeg"):
-            _add(glob_pattern)
-            _add(glob_pattern[:-4] + ".e")
-        else:
-            # Treat the glob as a name/path filter, and always target .e/.eeg.
-            _add(f"{glob_pattern}.e")
-            _add(f"{glob_pattern}.eeg")
+        # The pattern filters names; both extensions are always read, in any letter case.
+        stem = re.sub(r"\.(e|eeg)$", "", glob_pattern, flags=re.IGNORECASE)
+        _add(f"{stem}.[eE]")
+        _add(f"{stem}.[eE][eE][gG]")
 
         return sorted(candidates)
     raise FileNotFoundError(f"Input path not found: {input_path}")
@@ -812,6 +814,13 @@ def _select_channels(header, *, include_all: bool = False) -> list[int]:
                 ]
                 if channels:
                     return channels
+            elif label_count:
+                logger.warning(
+                    "Channel on/off flags ignored: %d flags for %d channels",
+                    len(header.ChannelInfo), label_count,
+                )
+        if header.Segments and header.Segments[0].chName:
+            return list(range(1, len(header.Segments[0].chName) + 1))
         if header.TSInfo:
             return list(range(1, len(header.TSInfo) + 1))
         if header.Segments and header.Segments[0].chName:
@@ -857,6 +866,60 @@ def _sampling_rate_variation(header, channels: Iterable[int]) -> tuple[bool, boo
     return mixed_across_channels, mixed_over_time
 
 
+def _require_constant_rates(header, channels: Iterable[int]) -> None:
+    """Refuse one continuous EDF signal for a channel whose rate changes over time.
+
+    An EDF signal has a single rate. Joining segments recorded at different rates
+    and labelling them with the first rate compresses or stretches later segments.
+    """
+    changed = [ch for ch in channels if _channel_rate_and_variation(header, ch - 1)[1]]
+    if changed:
+        raise RuntimeError(
+            f"Sampling rate changes between segments for {len(changed)} channel(s). "
+            "Use --split-by-segment or --resample-to."
+        )
+
+
+def _require_constant_identity(header, channels: Iterable[int]) -> None:
+    """Refuse a recording whose channel slots change label or reference between segments.
+
+    One EDF signal carries one label. Whether a relabelled slot is still the same
+    physical stream is not established, so neither label may be applied to both.
+    """
+    segments = header.Segments or []
+
+    def names(segment, zero_based: int) -> tuple[str, str]:
+        return tuple(
+            _clean_channel_label(values[zero_based]).upper() if zero_based < len(values or []) else ""
+            for values in (segment.chName, segment.refName)
+        )
+
+    changed = {
+        ch for ch in channels for seg in segments[1:] if names(seg, ch - 1) != names(segments[0], ch - 1)
+    }
+    if changed:
+        raise RuntimeError(
+            f"Channel label or reference changes between segments for {len(changed)} channel(s)"
+        )
+
+
+def _require_continuous_channels(header, channels: Sequence[int]) -> None:
+    """Refuse to join segments when a channel is absent from one: its later samples would move earlier."""
+    for seg_idx, segment in enumerate(header.Segments or []):
+        slots = [ch - 1 for ch in channels if ch <= len(segment.sampleCount)]
+        counts = [int(segment.sampleCount[slot]) for slot in slots]
+        # A slow channel legitimately has no sample in a segment shorter than its sample interval.
+        seconds = _segment_seconds(segment)
+        absent = sum(
+            count <= 0 and float(segment.samplingRate[slot]) * seconds >= 1.0
+            for slot, count in zip(slots, counts)
+        )
+        if absent and absent < len(counts) and len(header.Segments) > 1:
+            raise RuntimeError(
+                f"Segment {seg_idx + 1} has no samples for {absent} channel(s). Use --split-by-segment."
+            )
+
+
 def _require_scipy_resample():
     try:
         from scipy.signal import resample_poly
@@ -888,6 +951,21 @@ def _trim_or_pad(data: np.ndarray, target_len: int, *, axis: int = 0) -> np.ndar
     return np.pad(data, pad_width, mode="constant")
 
 
+def _resample_discrete(samples: np.ndarray, target_len: int) -> np.ndarray:
+    """Resample a trigger channel without inventing levels: keep the largest value in each new sample."""
+    if target_len <= 0 or not len(samples):
+        return np.empty(0, dtype=np.float32)
+    starts = np.arange(target_len) * len(samples) // target_len
+    high = np.maximum.reduceat(samples, starts)
+    low = np.minimum.reduceat(samples, starts)
+    return np.where(np.abs(low) > np.abs(high), low, high).astype(np.float32)
+
+
+def _refuse_missing(samples: np.ndarray) -> None:
+    if np.isnan(samples).any():
+        raise RuntimeError("Source samples are missing; resampling would smear the gap into the signal")
+
+
 def _resample_waveform(waveform: np.ndarray, original_fs: float, target_fs: float) -> np.ndarray:
     if target_fs <= 0:
         raise ValueError("Resample rate must be positive")
@@ -896,9 +974,14 @@ def _resample_waveform(waveform: np.ndarray, original_fs: float, target_fs: floa
 
     n_samples, n_channels = waveform.shape
     duration_seconds = n_samples / float(original_fs)
-    target_samples = max(int(round(duration_seconds * target_fs)), 1)
     if waveform.size == 0:
-        return np.zeros((target_samples, n_channels), dtype=waveform.dtype)
+        return np.zeros((0, n_channels), dtype=waveform.dtype)
+    target_samples = max(int(round(duration_seconds * target_fs)), 1)
+    if np.isnan(waveform).any():
+        return np.stack(
+            [_resample_vector(waveform[:, i], original_fs, target_fs, target_samples) for i in range(n_channels)],
+            axis=1,
+        )
     if n_samples == 1:
         return np.repeat(waveform, target_samples, axis=0).astype(waveform.dtype, copy=False)
 
@@ -921,13 +1004,23 @@ def _resample_vector(
         raise ValueError("Original sampling rate must be positive")
     if target_samples is None:
         duration_seconds = len(samples) / float(original_fs) if original_fs else 0.0
-        target_samples = max(int(round(duration_seconds * target_fs)), 1)
+        target_samples = max(int(round(duration_seconds * target_fs)), 1) if len(samples) else 0
     if target_samples <= 0:
         return np.empty(0, dtype=np.float32)
     if np.isclose(original_fs, target_fs) and target_samples == len(samples):
         return samples.astype(np.float32, copy=False)
     if len(samples) == 0:
-        return np.zeros(target_samples, dtype=np.float32)
+        return np.full(target_samples, np.nan, dtype=np.float32)
+    present = len(samples) - int(np.argmin(np.isnan(samples)[::-1])) if np.isnan(samples[-1]) else len(samples)
+    if np.isnan(samples).all():
+        return np.full(target_samples, np.nan, dtype=np.float32)
+    if present < len(samples):
+        # The end is missing: resample what exists and leave the rest missing.
+        kept = min(int(present / len(samples) * target_samples), target_samples)
+        result = np.full(target_samples, np.nan, dtype=np.float32)
+        result[:kept] = _resample_vector(samples[:present], original_fs, target_fs, kept)
+        return result
+    _refuse_missing(samples)
     if len(samples) == 1:
         return np.full(target_samples, float(samples[0]), dtype=np.float32)
     resample_poly = _require_scipy_resample()
@@ -938,15 +1031,9 @@ def _resample_vector(
 
 
 def _segment_target_samples(header, target_fs: float) -> list[int]:
-    durations = [float(seg.duration) for seg in header.Segments] if header.Segments else []
-    if not durations:
-        return []
-    total_duration = sum(durations)
-    total_target = max(int(round(total_duration * target_fs)), 1)
-    per_segment = [max(int(round(duration * target_fs)), 0) for duration in durations]
-    if per_segment:
-        per_segment[-1] = max(total_target - sum(per_segment[:-1]), 0)
-    return per_segment
+    """Split the target length so that every segment boundary is within half a sample of its true time."""
+    ends = np.cumsum([_segment_seconds(seg) for seg in header.Segments or []])
+    return np.diff(np.rint(ends * target_fs).astype(int), prepend=0).tolist()
 
 
 def _segment_sample_window(header, channel_zero_based: int, seg_idx: int) -> tuple[int, int] | None:
@@ -1005,21 +1092,46 @@ def _read_segment_waveform(
     return waveform
 
 
+def _read_segment_channels(
+    input_path: Path,
+    header,
+    channels: list[int],
+    seg_idx: int,
+) -> tuple[list[np.ndarray], list[float]]:
+    """Read one segment as (samples, rate) per channel, each at that channel's own rate."""
+    segment = header.Segments[seg_idx]
+    rates = [float(segment.samplingRate[ch - 1]) for ch in channels]
+    counts = {int(segment.sampleCount[ch - 1]) for ch in channels}
+    if len(counts) == 1 and len(set(rates)) == 1:
+        waveform = _read_segment_waveform(input_path, header, channels, seg_idx)
+        return [waveform[:, i] for i in range(waveform.shape[1])], rates
+    data = []
+    for ch in channels:
+        window = _segment_sample_window(header, ch - 1, seg_idx)
+        if window is None:
+            data.append(np.zeros(0, dtype=np.float32))
+        else:
+            data.append(read_nervus_data(
+                input_path, header, channels=[ch], begsample=window[0], endsample=window[1])[0])
+    return data, rates
+
+
 def _segment_events(
     events: Sequence[EventItem] | None,
     segment: SegmentInfo,
     seg_idx: int,
 ) -> list[EventItem]:
-    if not events or not segment.date or not segment.duration:
+    if not events or not segment.date:
         return []
     seg_start = segment.date
-    seg_end = seg_start + timedelta(seconds=float(segment.duration))
+    seg_end = seg_start + timedelta(seconds=_segment_seconds(segment))
     selected: list[EventItem] = []
     for event in events:
-        if event.segmentIndex == seg_idx:
-            selected.append(event)
-            continue
-        if event.date and seg_start <= event.date < seg_end:
+        # The reader assigns each event to one segment; dates decide only without that.
+        if event.segmentIndex is not None:
+            if event.segmentIndex == seg_idx:
+                selected.append(event)
+        elif event.date and seg_start <= event.date < seg_end:
             selected.append(event)
     return selected
 
@@ -1044,7 +1156,7 @@ def _sleep_stage_events(
     primary = sleep_scores[0]
     events: list[EventItem] = []
     for epoch in primary.epochs:
-        onset_s = (epoch.index - 1) * epoch.duration
+        onset_s = (epoch.index - 1) * primary.epoch_duration
         try:
             epoch_dt = recording_start + timedelta(seconds=onset_s)
         except (OverflowError, ValueError):
@@ -1124,6 +1236,7 @@ def _resample_channel_segments(
     channel: int,
     target_fs: float,
     target_segments: list[int],
+    discrete: bool = False,
 ) -> np.ndarray:
     channel_zb = channel - 1
     samples_out: list[np.ndarray] = []
@@ -1134,7 +1247,7 @@ def _resample_channel_segments(
             seg_samples = int(segment.sampleCount[channel_zb])
         target_len = target_segments[seg_idx] if seg_idx < len(target_segments) else 0
         if seg_samples <= 0 or target_len <= 0:
-            samples_out.append(np.zeros(target_len, dtype=np.float32))
+            samples_out.append(np.full(target_len, np.nan, dtype=np.float32))
             offset += max(seg_samples, 0)
             continue
         beg = offset + 1
@@ -1147,7 +1260,9 @@ def _resample_channel_segments(
         if rate is None or rate <= 0:
             rate = float(header.targetSamplingRate or 0.0)
         if rate <= 0:
-            samples_out.append(np.zeros(target_len, dtype=np.float32))
+            raise RuntimeError(f"Unable to determine sampling rate for channel {channel}")
+        if discrete:
+            samples_out.append(_resample_discrete(samples, target_len))
         else:
             samples_out.append(_resample_vector(samples, rate, target_fs, target_len))
         offset += seg_samples
@@ -1162,10 +1277,10 @@ def _read_and_resample_mixed(
     channels: list[int],
     target_fs: float,
     segment_aware: bool,
+    discrete: Sequence[int] = (),
 ) -> np.ndarray:
-    waveform = None
+    columns: list[np.ndarray] = []
     target_segments = _segment_target_samples(header, target_fs) if segment_aware else []
-    total_target = sum(target_segments) if target_segments else None
     for idx, ch in enumerate(channels):
         rate, varied = _channel_rate_and_variation(header, ch - 1)
         if rate is None or rate <= 0:
@@ -1177,23 +1292,21 @@ def _read_and_resample_mixed(
                 rate,
             )
         if segment_aware and target_segments:
-            resampled = _resample_channel_segments(
-                input_path, header, ch, target_fs, target_segments
-            )
-            target_samples = resampled.size
+            columns.append(_resample_channel_segments(
+                input_path, header, ch, target_fs, target_segments, idx in discrete
+            ))
+            continue
+        data = read_nervus_data(input_path, header, channels=[ch])
+        samples = data[0] if data.size else np.zeros(0, dtype=np.float32)
+        if idx in discrete:
+            target_samples = int(round(len(samples) / rate * target_fs))
+            columns.append(_resample_discrete(samples, target_samples))
         else:
-            data = read_nervus_data(input_path, header, channels=[ch])
-            samples = data[0] if data.size else np.zeros(0, dtype=np.float32)
-            if total_target is None:
-                duration = len(samples) / float(rate) if rate else 0.0
-                total_target = max(int(round(duration * target_fs)), 1)
-            target_samples = total_target
-            resampled = _resample_vector(samples, rate, target_fs, target_samples)
-        if waveform is None:
-            waveform = np.zeros((target_samples, len(channels)), dtype=np.float32)
-        waveform[: resampled.size, idx] = resampled
-    if waveform is None:
-        return np.zeros((0, 0), dtype=np.float32)
+            columns.append(_resample_vector(samples, rate, target_fs))
+    # A channel that ends early stays missing afterwards; it is not stretched to fit.
+    waveform = np.full((max(map(len, columns), default=0), len(columns)), np.nan, dtype=np.float32)
+    for idx, column in enumerate(columns):
+        waveform[: len(column), idx] = column
     return waveform
 
 
@@ -1220,7 +1333,7 @@ def _bandpass_filter(
         return waveform
     
     try:
-        from scipy.signal import butter, filtfilt
+        from scipy.signal import butter, sosfiltfilt
     except ImportError as exc:
         raise RuntimeError(
             "Filtering requires scipy. Install it with: uv pip install -p .venv scipy"
@@ -1228,36 +1341,32 @@ def _bandpass_filter(
     
     nyquist = fs / 2.0
     order = 4  # Standard order for EEG filtering
-    
-    # Determine filter type and normalized frequencies
+    for name, cutoff in (("lowcut", lowcut), ("highcut", highcut)):
+        if cutoff is not None and not (np.isfinite(cutoff) and cutoff >= 0):
+            raise ValueError(f"{name} must be a positive frequency, got {cutoff}")
+    if highcut == 0:
+        raise ValueError("highcut must be above 0 Hz")
+    if lowcut is not None and highcut is not None and lowcut >= highcut:
+        raise ValueError(f"lowcut ({lowcut} Hz) must be less than highcut ({highcut} Hz)")
+    if lowcut is not None and lowcut >= nyquist:
+        raise ValueError(f"lowcut ({lowcut} Hz) is not below the Nyquist frequency ({nyquist} Hz)")
+    lowcut = lowcut or None
+    if highcut is not None and highcut >= nyquist:
+        logger.warning("No low-pass applied: %g Hz is not below the Nyquist frequency (%g Hz)", highcut, nyquist)
+        highcut = None
+    if lowcut is None and highcut is None:
+        return waveform
+
+    # Second-order sections stay stable where a (b, a) design at a low cutoff/rate ratio does not.
     if lowcut is not None and highcut is not None:
-        # Bandpass filter
-        low = lowcut / nyquist
-        high = highcut / nyquist
-        # Clamp to valid range (0, 1)
-        low = max(0.001, min(low, 0.999))
-        high = max(0.001, min(high, 0.999))
-        if low >= high:
-            raise ValueError(f"lowcut ({lowcut} Hz) must be less than highcut ({highcut} Hz)")
-        b, a = butter(order, [low, high], btype="band")
+        sos = butter(order, [lowcut, highcut], btype="band", fs=fs, output="sos")
     elif lowcut is not None:
-        # High-pass filter only
-        low = lowcut / nyquist
-        low = max(0.001, min(low, 0.999))
-        b, a = butter(order, low, btype="high")
+        sos = butter(order, lowcut, btype="high", fs=fs, output="sos")
     else:
-        # Low-pass filter only (highcut is not None)
-        high = highcut / nyquist
-        high = max(0.001, min(high, 0.999))
-        b, a = butter(order, high, btype="low")
-    
-    # Apply zero-phase filtering to each channel
-    _, n_channels = waveform.shape
-    filtered = np.zeros_like(waveform)
-    for idx in range(n_channels):
-        filtered[:, idx] = filtfilt(b, a, waveform[:, idx])
-    
-    return filtered
+        sos = butter(order, highcut, btype="low", fs=fs, output="sos")
+
+    padlen = min(3 * (2 * len(sos) + 1), waveform.shape[0] - 1)
+    return sosfiltfilt(sos, waveform, axis=0, padlen=padlen).astype(waveform.dtype)
 
 
 def _notch_filter(
@@ -1291,7 +1400,7 @@ def _notch_filter(
     # Design notch filter
     w0 = notch_freq / (fs / 2.0)  # Normalized frequency
     if w0 >= 1.0:
-        # Notch frequency is at or above Nyquist - skip
+        logger.warning("No notch applied: %g Hz is not below the Nyquist frequency (%g Hz)", notch_freq, fs / 2)
         return waveform
     
     b, a = iirnotch(w0, quality_factor)
@@ -1300,17 +1409,65 @@ def _notch_filter(
     _, n_channels = waveform.shape
     filtered = np.zeros_like(waveform)
     for idx in range(n_channels):
-        filtered[:, idx] = filtfilt(b, a, waveform[:, idx])
+        filtered[:, idx] = filtfilt(b, a, waveform[:, idx], padlen=min(9, waveform.shape[0] - 1))
     
     return filtered
 
 
+def _filter_signals(
+    data: np.ndarray | Sequence[np.ndarray],
+    rates: Sequence[float],
+    labels: Sequence[str],
+    join_seconds: Sequence[float],
+    lowcut: float | None,
+    highcut: float | None,
+    notch: float | None,
+) -> np.ndarray | list[np.ndarray]:
+    """Filter each continuous stretch of each channel. Trigger channels are left alone.
+
+    A segment join or missing samples end a stretch, so no filter mixes signal across them.
+    """
+    if lowcut is None and highcut is None and not notch:
+        return data
+    if lowcut and all(lowcut >= rate / 2 for rate in rates):
+        raise ValueError(f"lowcut ({lowcut} Hz) is not below any channel's Nyquist frequency")
+    result = data.copy() if isinstance(data, np.ndarray) else [np.array(vec) for vec in data]
+    for vec, rate, label in zip(_columns(result), rates, labels):
+        if _categorize_channel(label) == "Stimulus" or not vec.size:
+            continue
+        channel_lowcut = lowcut
+        if lowcut and lowcut >= rate / 2:
+            logger.warning("No high-pass applied to %s: %g Hz is not below its Nyquist frequency", label, lowcut)
+            channel_lowcut = None
+        missing = np.isnan(vec)
+        edges = {0, vec.size, *(int(round(t * rate)) for t in join_seconds)}
+        edges.update((np.flatnonzero(np.diff(missing)) + 1).tolist())
+        bounds = sorted(edge for edge in edges if edge <= vec.size)
+        for begin, end in zip(bounds, bounds[1:]):
+            if missing[begin]:
+                continue
+            part = _bandpass_filter(vec[begin:end].reshape(-1, 1), rate, channel_lowcut, highcut)
+            vec[begin:end] = _notch_filter(part, rate, notch)[:, 0]
+    return result
+
+
+def _prefilter_text(
+    label: str, source_rate: float, rate: float,
+    lowcut: float | None, highcut: float | None, notch: float | None,
+) -> str:
+    """Describe the processing this conversion applied, for the EDF prefiltering field."""
+    parts = [f"RS:{source_rate:g}->{rate:g}Hz"] if source_rate != rate else []
+    if _categorize_channel(label) != "Stimulus":
+        nyquist = rate / 2
+        parts += [f"HP:{lowcut:g}Hz"] if lowcut and lowcut < nyquist else []
+        parts += [f"LP:{highcut:g}Hz"] if highcut and highcut < nyquist else []
+        parts += [f"N:{notch:g}Hz"] if notch and notch < nyquist else []
+    return " ".join(parts)
+
+
 def _ecg_channel_indices(channel_labels: list[str]) -> list[int]:
     """Return indices of channels identified as ECG/EKG."""
-    return [
-        i for i, label in enumerate(channel_labels)
-        if label.upper().strip() in ("EKG", "ECG")
-    ]
+    return [i for i, label in enumerate(channel_labels) if _categorize_channel(label) == "EKG"]
 
 
 def _apply_ecg_polarity_correction(
@@ -1407,6 +1564,9 @@ def _write_json_sidecar(
     start_time: datetime | None,
     events: Sequence[EventItem] | None,
     nrv_header: NervusHeader,
+    signals: Sequence[dict[str, object]] | None = None,
+    segment_index: int | None = None,
+    target: Path | None = None,
 ) -> None:
     """Write ML-friendly JSON sidecar with recording metadata.
     
@@ -1420,6 +1580,19 @@ def _write_json_sidecar(
     
     # Calculate duration
     duration_seconds = sample_count / sampling_rate if sampling_rate > 0 else None
+    if signals:
+        # The longest channel need not be the first one, whose rate sampling_rate is.
+        duration_seconds = max(s["sample_count"] / s["sampling_rate_hz"] for s in signals)
+    channel_items = _build_channels_list(channel_labels)
+    for item, signal in zip(channel_items, signals or []):
+        item.update(signal)
+    excluded = nrv_header.excludedChannels or []
+    if signals and nrv_header.Segments:
+        exported = {s["source_index"] for s in signals}
+        excluded = [i for i in range(1, len(nrv_header.Segments[0].chName) + 1) if i not in exported]
+
+    def seconds(value) -> float | None:
+        return value if value and np.isfinite(value) else None
     
     # Build channel type counts (flat, for easy filtering)
     type_counts = _count_channels_by_type(channel_labels)
@@ -1442,8 +1615,10 @@ def _write_json_sidecar(
                 if clean_text:
                     annotations.append({
                         "onset_seconds": onset,
-                        "duration_seconds": event.duration if event.duration else None,
+                        "duration_seconds": seconds(event.duration),
                         "text": clean_text,
+                        "type": event_id,
+                        "label": label if label != "-" else None,
                     })
             else:
                 # Skip noisy events: UNKNOWN type with placeholder label "-" or no label
@@ -1454,7 +1629,7 @@ def _write_json_sidecar(
                 # For meaningful system events, don't include user (reduces noise)
                 system_events.append({
                     "onset_seconds": onset,
-                    "duration_seconds": event.duration if event.duration else None,
+                    "duration_seconds": seconds(event.duration),
                     "type": event_id,
                     "label": label if label != "-" else None,
                 })
@@ -1479,12 +1654,13 @@ def _write_json_sidecar(
         "other_channel_count": type_counts.get("Other", 0) + type_counts.get("Reference", 0) + type_counts.get("Stimulus", 0),
         
         # ===== Channels list (for DataFrame: pd.DataFrame(data["channels"])) =====
-        "channels": _build_channels_list(channel_labels),
+        "channels": channel_items,
         
         # ===== Recording metadata =====
         "reference": nrv_header.reference,
         "n_segments": len(nrv_header.Segments) if nrv_header.Segments else 0,
-        "excluded_channels": nrv_header.excludedChannels if nrv_header.excludedChannels else [],
+        "segment_index": segment_index,  # 1-based; None when all segments are in this file
+        "excluded_channels": excluded,
         # ===== Clinical annotations (for NLP/labeling) =====
         "annotations": annotations,
         "annotation_count": len(annotations),
@@ -1494,8 +1670,185 @@ def _write_json_sidecar(
         "event_count": len(system_events),
     }
     
-    sidecar_path = output_path.with_suffix(".json")
-    sidecar_path.write_text(json.dumps(payload, indent=2))
+    (target or output_path.with_suffix(".json")).write_text(json.dumps(payload, indent=2, allow_nan=False))
+
+
+def _columns(data: np.ndarray | Sequence[np.ndarray]) -> list[np.ndarray]:
+    return [data[:, i] for i in range(data.shape[1])] if isinstance(data, np.ndarray) else list(data)
+
+
+def _missing_sample_events(
+    data: np.ndarray | Sequence[np.ndarray], rates: Sequence[float], start: datetime | None
+) -> list[EventItem]:
+    """Annotate the times at which stored samples are absent (NaN) in any channel."""
+    spans: list[tuple[float, float]] = []
+    affected = 0
+    for vec, rate in zip(_columns(data), rates):
+        absent = np.flatnonzero(np.isnan(vec))
+        if not absent.size:
+            continue
+        affected += 1
+        breaks = np.flatnonzero(np.diff(absent) > 1)
+        firsts = absent[np.concatenate(([0], breaks + 1))]
+        lasts = absent[np.concatenate((breaks, [absent.size - 1]))]
+        spans += [(first / rate, (last + 1) / rate) for first, last in zip(firsts, lasts)]
+    if not spans or start is None:
+        return []
+    merged: list[list[float]] = []
+    for begin, end in sorted(spans):
+        if merged and begin <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([begin, end])
+    return [
+        EventItem(
+            dateOLE=0.0, dateFraction=0.0, date=start + timedelta(seconds=begin), duration=end - begin,
+            user="", GUID="", IDStr="",
+            label=f"Signal missing in source: up to {affected} of {len(rates)} channels",
+        )
+        for begin, end in merged
+    ]
+
+
+def _require_free_outputs(outputs: Sequence[Path], *, overwrite: bool, json_sidecar: bool) -> None:
+    """Refuse to replace earlier output without permission, or to leave a sidecar describing another EDF."""
+    sidecars = [path.with_suffix(".json") for path in outputs]
+    existing = [path for path in (*outputs, *sidecars) if path.exists()]
+    if existing and not overwrite:
+        raise FileExistsError(f"{len(existing)} output file(s) already exist; use --overwrite to replace them")
+    if not json_sidecar and any(path.exists() for path in sidecars):
+        raise FileExistsError(
+            "An existing JSON sidecar would no longer describe its EDF; add --json-sidecar to replace both"
+        )
+
+
+def _write_outputs(
+    output: Path,
+    data: np.ndarray | Sequence[np.ndarray],
+    rates: Sequence[float],
+    labels: list[str],
+    patient_meta: dict[str, str],
+    start: datetime | None,
+    events: Sequence[EventItem],
+    *,
+    header: NervusHeader,
+    source_path: Path,
+    source_channels: Sequence[int],
+    inverted: Sequence[int],
+    json_sidecar: bool,
+    prefilter: Sequence[str] = (),
+    segment_index: int | None = None,
+    overwrite: bool = False,
+) -> None:
+    """Write one EDF and, when asked, its sidecar.
+
+    Both are complete beside their targets before either replaces one, so a failure leaves earlier
+    output as it was.
+    """
+    events = list(events) + _missing_sample_events(data, rates, start)
+    columns = _columns(data)
+    sidecar = output.with_suffix(".json")
+    staged_sidecar = partial_name(sidecar)
+    try:
+        if json_sidecar:
+            signals = [
+                {
+                    "sampling_rate_hz": float(rate),
+                    "sample_count": int(vec.size),
+                    "missing_sample_count": int(np.count_nonzero(np.isnan(vec))),
+                    "source_index": int(channel),
+                    "polarity_inverted": i in inverted,
+                    "processing": prefilter[i] if prefilter else "",
+                }
+                for i, (vec, rate, channel) in enumerate(zip(columns, rates, source_channels))
+            ]
+            _write_json_sidecar(
+                output, source_path=source_path, sampling_rate=float(rates[0]), channel_labels=labels,
+                sample_count=max(vec.size for vec in columns), start_time=start, events=events,
+                nrv_header=header, signals=signals, segment_index=segment_index, target=staged_sidecar,
+            )
+        # Checked again here: another process may have written the same name during the conversion.
+        _require_free_outputs([output], overwrite=overwrite, json_sidecar=json_sidecar)
+        write_edf(
+            output, data, float(rates[0]) if isinstance(data, np.ndarray) else list(rates), labels,
+            patient_meta, recording_start=start, annotations=events,
+            **({"prefilter": prefilter} if any(prefilter) else {}),
+        )
+        if json_sidecar:
+            os.replace(staged_sidecar, sidecar)
+    finally:
+        staged_sidecar.unlink(missing_ok=True)
+
+
+def _segment_seconds(segment: SegmentInfo) -> float:
+    """Length of a segment on the joined signal: that of its fastest channel.
+
+    Stored counts are whole samples, so a 1 Hz channel can overstate a segment by up to a second.
+    Taking the longest channel instead would add that error at every join.
+    """
+    counts, rates = getattr(segment, "sampleCount", None), getattr(segment, "samplingRate", None)
+    if counts is None or rates is None or not np.size(counts) or np.size(counts) != np.size(rates):
+        return float(segment.duration)
+    counts, rates = np.asarray(counts, dtype=float), np.asarray(rates, dtype=float)
+    usable = np.isfinite(rates) & (rates > 0) & (counts > 0)
+    if not usable.any():
+        return 0.0
+    fastest = rates[usable].max()
+    return float(counts[usable & (rates == fastest)].max() / fastest)
+
+
+def _signal_time(moment: datetime, segments: Sequence[SegmentInfo], starts: Sequence[float]) -> float:
+    """Map a clock time to seconds on the joined signal, from which gaps are removed.
+
+    A moment inside a removed gap maps to the join. A moment before the first sample
+    or after the last keeps its true distance (negative before the start).
+    """
+    begun = [i for i, seg in enumerate(segments) if seg.date and seg.date <= moment]
+    idx = max(begun, key=lambda i: segments[i].date, default=0)
+    offset = (moment - segments[idx].date).total_seconds()
+    if idx < len(segments) - 1:
+        offset = min(offset, _segment_seconds(segments[idx]))
+    return starts[idx] + offset
+
+
+def _gap_events(segments: Sequence[SegmentInfo] | None, start_time: datetime | None) -> list[EventItem]:
+    """One annotation per join that hides recording time, so the EDF states where time is missing."""
+    marks: list[EventItem] = []
+    position = 0.0
+    for before, after in zip(segments or [], (segments or [])[1:]):
+        position += _segment_seconds(before)
+        if not (before.date and after.date and start_time):
+            continue
+        gap = (after.date - before.date).total_seconds() - _segment_seconds(before)
+        rates = [float(r) for r in np.atleast_1d(before.samplingRate) if r > 0]
+        tolerance = 1.5 / max(rates) if rates else 0.0  # stored durations round to a sample
+        if gap < -tolerance:
+            logger.warning("Segments overlap or are out of order; joined in stored order")
+        elif gap > tolerance:
+            marks.append(EventItem(
+                dateOLE=0.0, dateFraction=0.0, date=start_time + timedelta(seconds=position),
+                duration=0.0, user="", GUID="", label=f"Recording gap: {gap:.3f} s removed", IDStr="",
+            ))
+    return marks
+
+
+def _export_events(nrv_header, *, vendor_style: bool) -> list[EventItem]:
+    """All annotations of a whole-recording EDF. Events and gap marks follow the joined signal; stages
+    stay at epoch number times epoch length."""
+    segments, start = nrv_header.Segments, nrv_header.startDateTime
+    events = _adjust_events_for_gaps(nrv_header.Events, segments, start)
+    if vendor_style:
+        events = _filter_vendor_events(events)
+    gaps = _gap_events(segments, start)
+    stages = _sleep_stage_events(nrv_header.SleepScores, start)
+    if gaps and stages:
+        # HYPNO-2 is open: which time the epoch number counts across a removed gap is not established,
+        # so no epoch is moved, shortened or left out on an assumption.
+        logger.warning(
+            "Hypnogram epochs are placed by epoch number; whether that number counts "
+            "the %d removed gap(s) is not established", len(gaps),
+        )
+    return list(normalize_events(events)) + stages + gaps
 
 
 def _adjust_events_for_gaps(
@@ -1512,7 +1865,7 @@ def _adjust_events_for_gaps(
     cumulative = 0.0
     for seg in segments:
         segment_starts.append(cumulative)
-        cumulative += float(seg.duration)
+        cumulative += _segment_seconds(seg)
 
     video_guids = {
         "{32F2469E-6792-4CAD-8E11-B7747688BB8B}",
@@ -1544,10 +1897,7 @@ def _adjust_events_for_gaps(
         if not event.date or not seg.date:
             adjusted.append(event)
             continue
-        offset = (event.date - seg.date).total_seconds()
-        if offset < 0:
-            offset = 0.0
-        onset = segment_starts[event.segmentIndex] + offset
+        onset = _signal_time(event.date, segments, segment_starts)
         if event.IDStr == "Review progress" and onset > 1.0:
             continue
         new_date = start_time + timedelta(seconds=onset)
@@ -1562,6 +1912,11 @@ def _adjust_events_for_gaps(
             event_label = event.label
             event_id = event.IDStr
             event_duration = event.duration
+            if event_duration and np.isfinite(event_duration) and 0 < event_duration < 1e9:
+                end = event.date + timedelta(seconds=float(event_duration))
+                recorded = _signal_time(end, segments, segment_starts) - onset
+                # Zero is right for an event wholly inside a gap; negative means segments out of order.
+                event_duration = recorded if recorded >= 0 else event_duration
         adjusted.append(
             EventItem(
                 dateOLE=event.dateOLE,
@@ -1578,7 +1933,8 @@ def _adjust_events_for_gaps(
                 rawLabel=event.rawLabel,
             )
         )
-        key = (event_id, round(onset, 3), event_label or "")
+        key = (event_id, round(onset, 3), event_label or "", event.annotation or "",
+               round(float(event_duration or 0.0), 3))
         if key in seen:
             adjusted.pop()
             continue
@@ -1601,6 +1957,7 @@ def convert_file(
     split_by_segment: bool = False,
     vendor_style: bool = False,
     status_cb=None,
+    overwrite: bool = False,
 ) -> Path:
     if status_cb:
         status_cb("read header")
@@ -1619,9 +1976,19 @@ def convert_file(
     if status_cb:
         status_cb("read data")
     channel_labels = _channel_labels(nrv_header, channels)
-    ecg_indices = _ecg_channel_indices(channel_labels)
-    recovered_channel_labels = _recover_channel_labels_from_montage(nrv_header, channel_labels)
+    _require_constant_identity(nrv_header, channels)
+    # Final names first: polarity, sidecar and EDF must all refer to the same label.
+    recovered_channel_labels = edf_labels(
+        _recover_channel_labels_from_montage(nrv_header, channel_labels)
+    )
+    ecg_indices = _ecg_channel_indices(recovered_channel_labels)
     mixed_across_channels, mixed_over_time = _sampling_rate_variation(nrv_header, channels)
+    if resample_to is not None:
+        _require_integer_output_rate(float(resample_to), context="Resample target")
+    if resample_to is None and not split_by_segment:
+        _require_constant_rates(nrv_header, channels)
+    if not split_by_segment:
+        _require_continuous_channels(nrv_header, channels)
     if resample_to is not None and mixed_over_time:
         logger.warning(
             "Sampling rates vary across segments; resampling is applied per segment."
@@ -1631,32 +1998,46 @@ def convert_file(
     output_dir.mkdir(parents=True, exist_ok=True)
     resolved_output = Path(output_path) if output_path else _candidate_output_path(input_path, output_dir, input_root)
     segments = nrv_header.Segments or []
-    if split_by_segment and len(segments) > 1:
+    split = split_by_segment and len(segments) > 1
+    _require_free_outputs(
+        [_segment_output_path(resolved_output, i, len(segments)) for i in range(len(segments))]
+        if split else [resolved_output],
+        overwrite=overwrite, json_sidecar=json_sidecar,
+    )
+    if split:
+        sleep_written = 0
         for seg_idx, segment in enumerate(segments):
             if status_cb:
                 status_cb(f"read data (segment {seg_idx + 1}/{len(segments)})")
-            seg_waveform = _read_segment_waveform(input_path, nrv_header, channels, seg_idx)
-            seg_fs = fs
-            if segment.samplingRate is not None and segment.samplingRate.size:
-                ch0 = channels[0] - 1
-                if ch0 < len(segment.samplingRate):
-                    seg_fs = float(segment.samplingRate[ch0])
-            if resample_to is None:
-                _require_integer_output_rate(seg_fs, context=f"Segment {seg_idx + 1}")
+            seg_data, seg_rates = _read_segment_channels(input_path, nrv_header, channels, seg_idx)
+            if not any(vec.size for vec in seg_data):
+                logger.warning(
+                    "Segment %d has no samples; no file written for it, and its %d event(s) are not exported",
+                    seg_idx + 1, len(_segment_events(nrv_header.Events, segment, seg_idx)),
+                )
+                continue
+            present = [i for i, vec in enumerate(seg_data) if vec.size]
+            if len(present) < len(seg_data):
+                logger.warning(
+                    "Segment %d has no samples for %d channel(s); they are left out of its file",
+                    seg_idx + 1, len(seg_data) - len(present),
+                )
+            seg_data = [seg_data[i] for i in present]
+            seg_rates = native_rates = [seg_rates[i] for i in present]
+            seg_labels = [recovered_channel_labels[i] for i in present]
+            seg_ecg = [k for k, i in enumerate(present) if i in ecg_indices]
             if resample_to is not None:
                 if status_cb:
                     status_cb(f"resample (segment {seg_idx + 1}/{len(segments)})")
-                seg_waveform = _resample_waveform(seg_waveform, float(seg_fs), float(resample_to))
-                seg_fs = float(resample_to)
-            if lowcut is not None or highcut is not None:
-                if status_cb:
-                    status_cb(f"bandpass filter (segment {seg_idx + 1}/{len(segments)})")
-                seg_waveform = _bandpass_filter(seg_waveform, float(seg_fs), lowcut, highcut)
-            if notch is not None and notch > 0:
-                if status_cb:
-                    status_cb(f"notch filter (segment {seg_idx + 1}/{len(segments)})")
-                seg_waveform = _notch_filter(seg_waveform, float(seg_fs), notch)
-            seg_waveform = _apply_ecg_polarity_correction(seg_waveform, ecg_indices)
+                seg_data = [
+                    _resample_discrete(vec, int(round(len(vec) / rate * resample_to)))
+                    if _categorize_channel(label) == "Stimulus"
+                    else _resample_vector(vec, rate, float(resample_to))
+                    for vec, rate, label in zip(seg_data, seg_rates, seg_labels)
+                ]
+                seg_rates = [float(resample_to)] * len(seg_data)
+            seg_data = _filter_signals(seg_data, seg_rates, seg_labels, [], lowcut, highcut, notch)
+            seg_data = _apply_ecg_polarity_correction(seg_data, seg_ecg)
 
             segment_events = _segment_events(nrv_header.Events, segment, seg_idx)
             if vendor_style:
@@ -1665,34 +2046,29 @@ def convert_file(
             segment_output = _segment_output_path(resolved_output, seg_idx, len(segments))
             segment_start = segment.date or nrv_header.startDateTime
             sleep_events = _sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime)
-            if sleep_events and segment_start and segment.duration:
-                seg_end = segment_start + timedelta(seconds=float(segment.duration))
+            if sleep_events and segment_start:
+                seg_end = segment_start + timedelta(seconds=_segment_seconds(segment))
                 sleep_events = [e for e in sleep_events if segment_start <= e.date < seg_end]
+            sleep_written += len(sleep_events)
             segment_events = list(segment_events) + sleep_events
             if status_cb:
                 status_cb(f"write edf (segment {seg_idx + 1}/{len(segments)})")
-            write_edf(
-                segment_output,
-                seg_waveform,
-                seg_fs,
-                recovered_channel_labels,
-                patient_meta,
-                recording_start=segment_start,
-                annotations=segment_events,
+            _write_outputs(
+                segment_output, seg_data, seg_rates, seg_labels, patient_meta, segment_start,
+                segment_events, header=nrv_header, source_path=input_path,
+                source_channels=[channels[i] for i in present], inverted=seg_ecg,
+                json_sidecar=json_sidecar, segment_index=seg_idx + 1, overwrite=overwrite,
+                prefilter=[
+                    _prefilter_text(label, native, rate, lowcut, highcut, notch)
+                    for label, native, rate in zip(seg_labels, native_rates, seg_rates)
+                ],
             )
-            if json_sidecar:
-                if status_cb:
-                    status_cb(f"write json (segment {seg_idx + 1}/{len(segments)})")
-                _write_json_sidecar(
-                    segment_output,
-                    source_path=input_path,
-                    sampling_rate=seg_fs,
-                    channel_labels=recovered_channel_labels,
-                    sample_count=seg_waveform.shape[0],
-                    start_time=segment_start,
-                    events=segment_events,
-                    nrv_header=nrv_header,
-                )
+        sleep_total = len(_sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime))
+        if sleep_written != sleep_total:
+            logger.warning(
+                "%d of %d hypnogram epochs start outside every segment and are not written",
+                sleep_total - sleep_written, sleep_total,
+            )
         logger.info(
             "Converted %s → %s (split into %d segments)",
             input_path.name,
@@ -1701,131 +2077,54 @@ def convert_file(
         )
         return _segment_output_path(resolved_output, 0, len(segments))
 
+    stimulus = [i for i, label in enumerate(recovered_channel_labels) if _categorize_channel(label) == "Stimulus"]
+    joins = np.cumsum([_segment_seconds(seg) for seg in segments[:-1]]).tolist()
+    native_rates = [_channel_rate_and_variation(nrv_header, ch - 1)[0] or fs for ch in channels]
+    signals: np.ndarray | list[np.ndarray]
     if resample_to is not None and (mixed_across_channels or mixed_over_time):
         if status_cb:
             status_cb("resample")
-        waveform = _read_and_resample_mixed(
-            input_path,
-            nrv_header,
-            channels,
-            float(resample_to),
-            segment_aware=mixed_over_time,
+        signals = _read_and_resample_mixed(
+            input_path, nrv_header, channels, float(resample_to),
+            segment_aware=mixed_over_time, discrete=stimulus,
         )
         fs = float(resample_to)
-        if lowcut is not None or highcut is not None:
-            if status_cb:
-                status_cb("bandpass filter")
-            waveform = _bandpass_filter(waveform, float(fs), lowcut, highcut)
-        if notch is not None and notch > 0:
-            if status_cb:
-                status_cb("notch filter")
-            waveform = _notch_filter(waveform, float(fs), notch)
-        waveform = _apply_ecg_polarity_correction(waveform, ecg_indices)
-        adjusted_events = _adjust_events_for_gaps(
-            nrv_header.Events, nrv_header.Segments, nrv_header.startDateTime
-        )
-        if vendor_style:
-            adjusted_events = _filter_vendor_events(adjusted_events)
-        adjusted_events = normalize_events(adjusted_events)
-        adjusted_events = list(adjusted_events) + _sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime)
-        if status_cb:
-            status_cb("write edf")
-        write_edf(
-            resolved_output, waveform, fs, recovered_channel_labels, patient_meta,
-            recording_start=nrv_header.startDateTime, annotations=adjusted_events,
-        )
-        edf_fs: float | list[float] = fs
-        edf_sample_count: int = waveform.shape[0]
-    elif mixed_across_channels and resample_to is None:
-        # Native multi-rate: read each channel at its own sampling frequency and
-        # write them to EDF without any upsampling.
+        rates = [fs] * len(channels)
+        signals = _filter_signals(signals, rates, recovered_channel_labels, joins, lowcut, highcut, notch)
+    elif mixed_across_channels:
+        # Native multi-rate: each channel keeps its own sampling frequency.
         if status_cb:
             status_cb("read data (multi-rate)")
-        ch_data_list, ch_rate_list = _read_channels_native_multirate(
-            input_path, nrv_header, channels
-        )
-        # Apply optional filters per channel at its native rate
-        if lowcut is not None or highcut is not None:
-            if status_cb:
-                status_cb("bandpass filter")
-            ch_data_list = [
-                _bandpass_filter(d.reshape(-1, 1), r, lowcut, highcut)[:, 0]
-                for d, r in zip(ch_data_list, ch_rate_list)
-            ]
-        if notch is not None and notch > 0:
-            if status_cb:
-                status_cb("notch filter")
-            ch_data_list = [
-                _notch_filter(d.reshape(-1, 1), r, notch)[:, 0]
-                for d, r in zip(ch_data_list, ch_rate_list)
-            ]
-        ch_data_list = _apply_ecg_polarity_correction(ch_data_list, ecg_indices)
-        adjusted_events = _adjust_events_for_gaps(
-            nrv_header.Events, nrv_header.Segments, nrv_header.startDateTime
-        )
-        if vendor_style:
-            adjusted_events = _filter_vendor_events(adjusted_events)
-        adjusted_events = normalize_events(adjusted_events)
-        adjusted_events = list(adjusted_events) + _sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime)
-        if status_cb:
-            status_cb("write edf")
-        write_edf(
-            resolved_output, ch_data_list, ch_rate_list, recovered_channel_labels, patient_meta,
-            recording_start=nrv_header.startDateTime, annotations=adjusted_events,
-        )
-        edf_fs = ch_rate_list
-        edf_sample_count = max((len(d) for d in ch_data_list), default=0)
+        signals, rates = _read_channels_native_multirate(input_path, nrv_header, channels)
+        signals = _filter_signals(signals, rates, recovered_channel_labels, joins, lowcut, highcut, notch)
     else:
-        waveform = read_nervus_data(input_path, nrv_header, channels=channels).T  # samples x channels
-
-        # Apply optional bandpass/highpass/lowpass filter
-        if lowcut is not None or highcut is not None:
-            if status_cb:
-                status_cb("bandpass filter")
-            waveform = _bandpass_filter(waveform, float(fs), lowcut, highcut)
-
-        # Apply optional notch filter (powerline removal)
-        if notch is not None and notch > 0:
-            if status_cb:
-                status_cb("notch filter")
-            waveform = _notch_filter(waveform, float(fs), notch)
-
+        signals = read_nervus_data(input_path, nrv_header, channels=channels).T  # samples x channels
+        rates = [float(fs)] * len(channels)
+        signals = _filter_signals(signals, rates, recovered_channel_labels, joins, lowcut, highcut, notch)
         if resample_to is not None:
             if status_cb:
                 status_cb("resample")
-            waveform = _resample_waveform(waveform, float(fs), float(resample_to))
+            source = signals
+            signals = _resample_waveform(source, float(fs), float(resample_to))
+            if signals is not source:
+                for i in stimulus:
+                    signals[:, i] = _resample_discrete(source[:, i], signals.shape[0])
             fs = float(resample_to)
+            rates = [fs] * len(channels)
+    signals = _apply_ecg_polarity_correction(signals, ecg_indices)
 
-        waveform = _apply_ecg_polarity_correction(waveform, ecg_indices)
-        adjusted_events = _adjust_events_for_gaps(
-            nrv_header.Events, nrv_header.Segments, nrv_header.startDateTime
-        )
-        if vendor_style:
-            adjusted_events = _filter_vendor_events(adjusted_events)
-        adjusted_events = normalize_events(adjusted_events)
-        adjusted_events = list(adjusted_events) + _sleep_stage_events(nrv_header.SleepScores, nrv_header.startDateTime)
-        if status_cb:
-            status_cb("write edf")
-        write_edf(
-            resolved_output, waveform, fs, recovered_channel_labels, patient_meta,
-            recording_start=nrv_header.startDateTime, annotations=adjusted_events,
-        )
-        edf_fs = fs
-        edf_sample_count = waveform.shape[0]
-
-    if json_sidecar:
-        if status_cb:
-            status_cb("write json")
-        _write_json_sidecar(
-            resolved_output,
-            source_path=input_path,
-            sampling_rate=edf_fs if isinstance(edf_fs, float) else edf_fs[0],
-            channel_labels=recovered_channel_labels,
-            sample_count=edf_sample_count,
-            start_time=nrv_header.startDateTime,
-            events=adjusted_events,
-            nrv_header=nrv_header,
-        )
+    if status_cb:
+        status_cb("write edf")
+    _write_outputs(
+        resolved_output, signals, rates, recovered_channel_labels, patient_meta,
+        nrv_header.startDateTime, _export_events(nrv_header, vendor_style=vendor_style),
+        header=nrv_header, source_path=input_path, source_channels=channels,
+        inverted=ecg_indices, json_sidecar=json_sidecar, overwrite=overwrite,
+        prefilter=[
+            _prefilter_text(label, native, rate, lowcut, highcut, notch)
+            for label, native, rate in zip(recovered_channel_labels, native_rates, rates)
+        ],
+    )
     logger.info(
         "Converted %s → %s (%d channels @ %.2f Hz)",
         input_path.name,
@@ -1877,6 +2176,7 @@ def main(argv: list[str] | None = None) -> int:
 
     candidate_outputs: dict[tuple[Path, Path | None], Path] = {}
     collisions: dict[Path, list[tuple[Path, Path | None]]] = {}
+    split = bool(getattr(args, "split_by_segment", False))
     for source_path, source_root in inputs_with_roots:
         candidate = _candidate_output_path(source_path, output_dir, source_root)
         key = (source_path, source_root)
@@ -1885,12 +2185,14 @@ def main(argv: list[str] | None = None) -> int:
 
     resolved_outputs: dict[tuple[Path, Path | None], Path] = {}
     for candidate, sources in collisions.items():
-        if len(sources) == 1:
+        # "x_seg1.e" would share an output name with segment 1 of "x.e".
+        parent = candidate.with_name(re.sub(r"_seg\d+$", "", candidate.stem) + candidate.suffix)
+        if len(sources) == 1 and not (split and parent != candidate and parent in collisions):
             resolved_outputs[sources[0]] = candidate
             continue
         for source_path, source_root in sources:
             digest = hashlib.sha1(
-                str(source_path).encode("utf-8"),
+                str(source_path.resolve()).encode("utf-8"),
                 usedforsecurity=False,
             ).hexdigest()[:8].upper()
             resolved_outputs[(source_path, source_root)] = candidate.with_name(
@@ -1917,6 +2219,7 @@ def main(argv: list[str] | None = None) -> int:
                 notch=getattr(args, "notch", None),
                 split_by_segment=bool(getattr(args, "split_by_segment", False)),
                 vendor_style=bool(getattr(args, "vendor_style", False)),
+                overwrite=bool(getattr(args, "overwrite", False)),
                 status_cb=status_cb,
             )
 
@@ -1950,11 +2253,13 @@ def main(argv: list[str] | None = None) -> int:
                 notch=args.notch,
                 split_by_segment=bool(getattr(args, "split_by_segment", False)),
                 vendor_style=bool(getattr(args, "vendor_style", False)),
+                overwrite=bool(getattr(args, "overwrite", False)),
             )
             success += 1
         except Exception as exc:  # pragma: no cover - logged for CLI feedback
             logger.error("Failed to convert %s: %s", source_path, exc)
-    if success == 0:
+    if success < len(inputs_with_roots):
+        logger.error("%d of %d file(s) were not converted", len(inputs_with_roots) - success, len(inputs_with_roots))
         return 1
     return 0
 

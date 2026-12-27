@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import struct
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,6 +10,8 @@ from pathlib import Path
 import numpy as np
 
 from .types import EventItem, NervusHeader, SegmentInfo, TSEntry
+
+logger = logging.getLogger(__name__)
 
 _LEGACY_ANNOTATION_GUID = "{LEGACY-ANNOTATION}"
 _BYTES_PER_VALUE = 2
@@ -71,16 +74,17 @@ def _parse_date(date_parts: list[int]) -> tuple[int, int, int]:
         day, month, year = a, b, c
     else:
         day, month, year = a, b, c
-    return _normalize_year(year), max(1, min(12, month)), max(1, min(31, day))
+    return _normalize_year(year), month, day
 
 
-def _build_datetime(date_parts: list[int], time_parts: list[int]) -> datetime:
+def _build_datetime(date_parts: list[int], time_parts: list[int]) -> datetime | None:
+    """Return the stored time, or None when it is not a valid date."""
     try:
         year, month, day = _parse_date(date_parts)
         hour, minute, second = (time_parts + [0, 0, 0])[:3]
         return datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
-    except Exception:
-        return datetime(1970, 1, 1, tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 def _read_annotations(
@@ -155,7 +159,11 @@ def _read_annotations(
                 )
             )
         else:
+            logger.warning("Legacy annotation record of unknown type; it and all later records are not read")
             break
+    undated = sum(event.date is None for event in events)
+    if undated:
+        logger.warning("%d legacy annotation(s) without a valid date are left out of the EDF", undated)
     return events
 
 
@@ -211,6 +219,9 @@ def read_legacy_header(path: str | Path) -> NervusHeader:
         _ = [_read_u16(handle) for _ in range(3)]
 
         start_dt = _build_datetime(start_date, start_time)
+        if start_dt is None:
+            logger.warning("Recording start is not a valid date; written as 1970-01-01")
+            start_dt = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
         loc1 = locs_by_id.get(1)
         if not loc1:
@@ -277,7 +288,9 @@ def read_legacy_header(path: str | Path) -> NervusHeader:
     labels = [ch.get("name") or f"Ch{idx+1}" for idx, ch in enumerate(chan_info)]
     refs = [ch.get("reference") or "" for ch in chan_info]
     conv = np.array([ch.get("conv", 1.0) for ch in chan_info], dtype=float)
-    conv[np.isclose(conv, 0.0)] = 1.0
+    if not np.isfinite(conv).all():
+        raise ValueError("Legacy file has a non-finite calibration factor")
+    conv[conv == 0.0] = 1.0
     sampling = np.full(nr_traces, sampling_rate, dtype=float)
     sample_counts = np.full(nr_traces, int(nr_values), dtype=int)
     eeg_offset = np.zeros(nr_traces, dtype=float)
@@ -375,6 +388,8 @@ def read_legacy_data(
         channel_selection = sorted(set(int(ch) for ch in channels))
         if any(ch < 1 for ch in channel_selection):
             raise ValueError("Channel indices must be 1-based and positive")
+        if channel_selection and channel_selection[-1] > nr_traces:
+            raise ValueError(f"Channel {channel_selection[-1]} exceeds the {nr_traces} stored traces")
 
     beg = 1 if begsample is None else int(begsample)
     end = nr_values if endsample is None else int(endsample)
@@ -392,17 +407,15 @@ def read_legacy_data(
         raw = np.fromfile(handle, dtype="<i2", count=requested * nr_traces)
 
     usable = min(requested, raw.size // nr_traces)
-    if usable <= 0:
-        return np.empty((len(channel_selection), 0), dtype=np.float32)
-
     raw = raw[: usable * nr_traces].reshape(usable, nr_traces)
     channel_indices = [ch - 1 for ch in channel_selection if ch - 1 < nr_traces]
-    data = np.zeros((requested, len(channel_indices)), dtype=np.float32)
+    # Frames beyond the end of a truncated file stay NaN, never 0 uV.
+    data = np.full((requested, len(channel_indices)), np.nan, dtype=np.float32)
     if channel_indices:
         selected = raw[:, channel_indices].astype(np.float32, copy=False)
         for idx, ch in enumerate(channel_indices):
             factor = float(conv[ch]) if ch < len(conv) else 1.0
-            if np.isclose(factor, 0.0):
+            if factor == 0.0:
                 factor = 1.0
             data[:usable, idx] = selected[:, idx] * factor
     return data.T

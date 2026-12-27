@@ -4,6 +4,52 @@
 
 -
 
+## 0.4.3rc3+bdi.1 (candidate, not approved for production)
+
+Built directly on `0.4.2+bdi.1`. Defect numbers refer to the converter QMS register in bdi-pipeline. A synthetic set of
+120 recordings that no defect touches (integer rates, contiguous segments, exactly representable ranges, in-range
+events) gives byte-identical EDF files.
+
+Changes to signal values, timing or channel identity:
+
+- Samples are encoded with the physical bounds stored in the header (AMP-1, AMP-2).
+- Fractional and changing sampling rates keep an exact time axis. Files whose channels cannot share a whole-second
+  record of at most 60 s are refused, as is a rate change between segments unless splitting or resampling (RATE).
+- Every non-zero calibration scale is applied; scales below 1e-8 were replaced by 1 (CAL-01).
+- Samples missing from the source no longer read as 0 uV. They and the end of a partial last record use the code closest
+  to 0 uV, and missing signal is annotated and counted (IO, PAD). A channel whose range excludes 0 uV has no such code.
+- ECG polarity follows the final label, so a recovered or numbered EKG is inverted like a native one (ECG-N1).
+- A channel whose label or reference changes between segments, or that is absent from one segment of a joined file, is
+  refused (CH-02, CH-N1).
+
+Changes to annotations:
+
+- Hypnogram stages use the nominal epoch grid (HYPNO-1). Multi-section and non-30 s hypnograms are read (HYPNO-03).
+- Events follow recorded samples across removed gaps, keep their distance before the first sample, and are not merged
+  when their text or duration differs. Each removed gap is annotated (EVENT, TIME).
+- Control characters, invalid durations and invalid dates no longer corrupt or misplace annotations (ANN, DATE-01).
+
+Changes to operation and metadata:
+
+- Any failed file gives a non-zero exit code.
+- Existing output is replaced only with `--overwrite`; otherwise that recording is a failure and the rest of the batch
+  continues (DISC-01, OPS). EDF and JSON are complete before either is replaced, so a failed run keeps the earlier pair.
+- Labels are unique as stored. The sidecar has per-channel rate, counts, source slot, polarity and processing.
+- Filters and resampling, when requested, are stable, segment-aware and recorded (DSP).
+
+Known limitations, as in `0.4.2+bdi.1`:
+
+- **Only one channel table is used.** A recording whose labels, references, rates or calibration change can carry one
+  table's values throughout, without a warning (CH-02, PARSE-C2). It is not always the first table: the misread
+  InfoChangeStream can select the second. Hold such recordings out.
+- **Hypnogram stages after a removed gap are placed as before**, at epoch number times epoch length, while signal and
+  events are joined (HYPNO-2). Which time the epoch number counts is not established for every recording, so no epoch is
+  moved, shortened or left out; a warning is given. `0.4.3rc2` moved them to the joined signal; that is withdrawn.
+- Partial hypnogram scores are reported, not exported. The first complete score is exported whatever its scorer number.
+- Records above 61,440 bytes; two-digit header years for 1899/1970 placeholder starts; the start's fractional second is
+  only in the sidecar.
+- Patient identity in the EDF header and source paths in the sidecar are written as before: BDI linkage reads them.
+
 ## 0.4.2+bdi.1 (2026-12-01)
 
 First release of the BDI-maintained converter: the one converter BDI Pipeline and Computerome pin. It is
