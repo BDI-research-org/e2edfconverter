@@ -506,9 +506,10 @@ def test_ts01_float32_offset_fallback_heuristic_known_answer():
     assert e.eeg_offset != 2.5e9 and abs(e.eeg_offset) < 1e-6  # silently replaced by low-4-bytes-as-f32 garbage, pinned
 
 
-def test_ts01_truncated_table_is_shortened_silently_pinned_pr2_covers():
+def test_ts01_truncated_table_is_refused():
     buf = bytearray(_dyn_ts([256.0, 256.0, 256.0]))
-    assert len(hdr._parse_tsinfo_entries(bytes(buf[: len(buf) - 552]), 752, 760)) == 2  # declared 3
+    with pytest.raises(ValueError, match="declares 3 entries but holds only 2"):
+        hdr._parse_tsinfo_entries(bytes(buf[: len(buf) - 552]), 752, 760)
 
 
 @pytest.mark.skip(reason="needs Computerome: TS-01 population counts")
@@ -656,14 +657,18 @@ def test_seg01_segment_order_not_validated_pinned():
 
 
 def test_segn2_segments_with_different_channel_counts_crash_not_silent():
-    """TS tables with different channel counts across segments: _build_public_header names the segment."""
+    """TS tables with different channel counts across segments: metadata is readable, no waveform is."""
+    from nicolet_e2edf.nicolet.data import read_nervus_data
+
     def seg(n):
         return SegmentInfo(0.0, T0, 10.0, [f"C{i}" for i in range(n)], ["R"] * n,
                            np.full(n, 256.0), np.ones(n), np.full(n, 2560), np.zeros(n))
     h = NervusHeader(filename=Path("x.e"))
     h.Segments = [seg(3), seg(2)]
+    h.format = "nicolet-e"
+    assert hdr._build_public_header(h)["nChans"] == 3
     with pytest.raises(ValueError, match="Segment 2 has 2 channel slots"):
-        hdr._build_public_header(h)
+        read_nervus_data(Path("x.e"), h)
 
 
 @pytest.mark.skip(reason="needs Computerome: SEG-01 population + rounding")

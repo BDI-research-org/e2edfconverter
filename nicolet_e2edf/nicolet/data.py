@@ -85,6 +85,18 @@ def _collect_sections(header: NervusHeader, section_idx: int):
     return sections, np.array(lengths, dtype=np.int64), cumulative
 
 
+def require_equal_slots(header: NervusHeader) -> None:
+    """Refuse a recording whose segments have different numbers of channel slots.
+
+    The header of such a recording is readable. Its streams have no single channel table, so no
+    waveform is read with the first one.
+    """
+    counts = [len(segment.sampleCount) for segment in header.Segments or []]
+    for number, count in enumerate(counts[1:], 2):
+        if count != counts[0]:
+            raise ValueError(f"Segment {number} has {count} channel slots; segment 1 has {counts[0]}")
+
+
 def _accumulate_segment_lengths(header: NervusHeader, channel_zero_based: int) -> np.ndarray:
     lengths = [int(segment.sampleCount[channel_zero_based]) for segment in header.Segments]
     return np.concatenate(([0], np.cumsum(lengths, dtype=np.int64)))
@@ -403,6 +415,7 @@ def read_nervus_data(
 
     if not header.Segments:
         raise ValueError("Header does not contain segment information")
+    require_equal_slots(header)
     channel_selection = _normalise_channel_selection(header, channels)
     zero_based_channels = [ch - 1 for ch in channel_selection]
     base_channel = zero_based_channels[0]
